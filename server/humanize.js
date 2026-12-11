@@ -8,7 +8,7 @@ const DEFAULTS = {
     calmBang: true,       // at most one "!" and often none
     dropQuestion: 0.3,    // chance to drop a trailing "?"
     typo: 0.04,           // chance of a typo followed by a "*fix" bubble
-    rethink: false,       // a message arriving before her first bubble shows: drop the reply and think again (one more brain call)
+    rethink: true,        // a message arriving before her first bubble shows: drop the reply and think again (one more brain call)
     typoUnsend: 0.5,      // share of typos fixed by unsending the bubble and sending it again, instead of "*fix"
     hesitate: 0.08,       // chance she starts typing, stops, and starts again before her first bubble
 };

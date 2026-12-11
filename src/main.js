@@ -24,8 +24,6 @@ const state = {
     isFileDirty: false,
     showNotes: readPref("showNotes", true),
     isFullRole: readPref("fullRole", true),
-    idleMinutes: 15,
-    nudges: 0,
     profileId: "",
     profiles: [],
     isLocal: true,
@@ -45,7 +43,7 @@ const state = {
     backups: [],
     logicNext: 0,
     isLogicPolling: false,
-    rethinkOnInterrupt: false,
+    rethinkOnInterrupt: true,
     config: null,
     pushPreview: true,
     // The signed-in user, and what they may do with the character on screen
@@ -408,7 +406,6 @@ const engineApi = {
     ...api,
     chat: tracked(api.chat),
     greet: tracked(api.greet),
-    nudge: tracked(api.nudge),
     afterthought: tracked(api.afterthought),
 };
 
@@ -419,7 +416,6 @@ const engine = createEngine({
     api: engineApi,
     settings: () => ({
         clientId: state.clientId,
-        idleMinutes: state.idleMinutes,
         rethinkOnInterrupt: state.rethinkOnInterrupt,
         showNotes: state.showNotes,
     }),
@@ -1226,10 +1222,7 @@ function setElsewhere(isElsewhere) {
     const el = $("[data-elsewhere]");
     el?.classList.toggle("hidden", !isElsewhere);
     el?.classList.toggle("grid", isElsewhere);
-    if (isElsewhere) {
-        engine.stopIdle();
-        engine.stopAfterthought();
-    }
+    if (isElsewhere) engine.stopAfterthought();
 }
 
 // Tell the server right away when the chat is hidden or closed, so her next message becomes a push
@@ -1285,10 +1278,7 @@ if (typeof window !== "undefined") {
             state.config = await api.saveConfig(values);
             const el = $("[data-config-fields]");
             if (el) el.innerHTML = configFields(state.config);
-            // The idle nudge timer lives in this page, so it picks up the new value right away
-            state.idleMinutes = Number(state.config?.values?.idleMinutes ?? state.idleMinutes);
             state.pushPreview = state.config?.values?.pushPreview !== false;
-            engine.armIdle();
             if (msg) msg.textContent = "✓ บันทึกแล้ว";
         } catch (err) {
             if (msg) msg.textContent = err.message;
@@ -2011,8 +2001,7 @@ async function boot() {
         state.name = data?.name ?? "เพื่อน";
         state.brain = data?.brain ?? null;
         state.status = data?.status ?? null;
-        state.idleMinutes = Number(data?.idleMinutes ?? 15);
-        state.rethinkOnInterrupt = data?.rethinkOnInterrupt === true;
+        state.rethinkOnInterrupt = data?.rethinkOnInterrupt !== false;
         state.pushPreview = data?.pushPreview !== false;
         state.lastSeenAgentAt = Number(data?.lastAgentAt ?? 0);
         // The history below already has everything said up to this number
@@ -2075,9 +2064,8 @@ async function boot() {
     await initPush();
     renderNotify();
 
-    // She notices you opened the chat, then decides whether to say hi.
-    // Asleep by her routine in persona.md: no hello, she'll see your messages when she wakes.
-    // With messages still waiting she answers those instead of saying hello.
+    // Messages still waiting get answered; only a brand-new chat gets a hello (she can't see you open the app).
+    // Asleep by her routine in persona.md: she'll see your messages when she wakes.
     $("[data-chat-input]")?.focus();
     await engine.greet();
 }

@@ -5,7 +5,7 @@ import { loadSettings, saveSettings } from "./profiles.js";
 // Each one used to live only in .env, so changing it meant editing a file and restarting.
 // Now the page saves them in settings.json; .env (or the default here) is only the starting value.
 export const FIELDS = {
-    idleMinutes:     { type: "number", env: "IDLE_MINUTES",     def: 15,   min: 0,    max: 240,    label: "เงียบกี่นาทีแล้วเธอทักมา (0 = ไม่ทัก)" },
+    idleMinutes:     { type: "number", env: "IDLE_MINUTES",     def: 15,   min: 0,    max: 240,    label: "คุณเงียบไปกลางบทสนทนา เธออาจทักตามหลังราว 2–6 เท่าของค่านี้ (นาที, 0 = ไม่ทัก)" },
     awayPingHours:   { type: "number", env: "AWAY_PING_HOURS",  def: 4,    min: 0,    max: 72,     label: "ปิดแชทไปกี่ชั่วโมงแล้วเธออาจทักมาเอง (0 = ไม่ทัก)" },
     awayPerDay:      { type: "number", env: "AWAY_PER_DAY",     def: 2,    min: 0,    max: 10,     label: "ทักตอนปิดแชทได้วันละกี่ครั้ง" },
     memoryBudget:    { type: "number", env: "MEMORY_BUDGET",    def: 3500, min: 1000, max: 30000,  label: "ความจำยาวเกินกี่ตัวอักษรแล้วส่งเฉพาะที่เกี่ยวข้อง" },

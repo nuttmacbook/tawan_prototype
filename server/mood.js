@@ -73,6 +73,10 @@ export const stageOf = (closeness) => [ ...STAGES ].reverse().find((s) => closen
 
 /* ------------------------------------ read / write */
 
+// state.md lines for the messages she sent first that are still unanswered
+const UNANSWERED = "ทักไปแล้วยังไม่ได้คำตอบ";
+const LAST_INIT = "ทักก่อนครั้งล่าสุด";
+
 /**
  * Reads state.md. Unknown or broken lines fall back to defaults instead of throwing.
  * @returns {Promise<{ moods: {name: string, value: number, base: number}[], closeness: number, messages: number, lastSeen: number | null, moodUpdated: number | null }>}
@@ -98,6 +102,9 @@ export async function loadState() {
         messages: Number(rel["จำนวนข้อความ"] ?? 0) || 0,
         lastSeen: parseTime(rel["คุยครั้งล่าสุด"]),
         moodUpdated: parseTime(rel["อัปเดตอารมณ์ล่าสุด"]),
+        // Messages she sent first (follow-ups, texts while you were away) that you haven't answered yet
+        unanswered: Math.max(0, Number(rel[UNANSWERED] ?? 0) || 0),
+        lastInitAt: parseTime(rel[LAST_INIT]),
     };
 }
 
@@ -119,6 +126,8 @@ export async function saveState(state) {
         `- จำนวนข้อความ: ${state.messages}`,
         `- คุยครั้งล่าสุด: ${fmtTime(state.lastSeen)}`,
         `- อัปเดตอารมณ์ล่าสุด: ${fmtTime(state.moodUpdated)}`,
+        `- ${UNANSWERED}: ${Number(state.unanswered ?? 0) || 0}`,
+        `- ${LAST_INIT}: ${fmtTime(state.lastInitAt ?? null)}`,
         "",
     ].join("\n");
     await writeAtomic(FILES.state, text);
@@ -186,7 +195,18 @@ export function markUserMessage(now = Date.now(), count = 1) {
         state.lastSeen = now;
         state.messages += n;
         state.closeness = clamp(state.closeness + CLOSENESS_PER_MESSAGE * Math.min(n, MAX_MESSAGES_COUNTED), 0, 100);
+        // You answered: whatever she sent first is answered too
+        state.unanswered = 0;
         return gap;
+    });
+}
+
+/** She texted first (a follow-up, or a message while you were away); counted until you answer */
+export function noteInitiation(now = Date.now()) {
+    return changeState((state) => {
+        state.unanswered = (Number(state.unanswered) || 0) + 1;
+        state.lastInitAt = now;
+        return state.unanswered;
     });
 }
 

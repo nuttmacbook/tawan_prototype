@@ -12,7 +12,7 @@ try {
 process.on("unhandledRejection", (err) => console.error("unhandled:", err?.stack ?? err));
 
 const {
-    chat, greet, nudge, resetSession, personaName, brainMode, consolidateHistory, compactMemory, hasApiKey, presence,
+    chat, greet, resetSession, personaName, brainMode, consolidateHistory, compactMemory, hasApiKey, presence,
     addReaction, awayPing, switchExclusive, forgetSession, noteUnsent, promptStats, cutLastReply, complete, afterthought, cancelAfterthought, onProfileSwitch,
 } = await import("./brain.js");
 const users = await import("./users.js");
@@ -144,7 +144,7 @@ const mergeReplies = (list) => {
     };
 };
 
-/** A hidden tab can still ask her to speak (nudge, afterthought); you hear it on your phone */
+/** A hidden tab can still ask her to speak (a follow-up); you hear it on your phone */
 const pushIfAway = (result) => {
     if (result?.bubbles?.length && !isWatching()) pushMessage(visibleBubbles(result));
     return result;
@@ -389,7 +389,6 @@ const routes = {
             status: await statusPayload(),
             history,
             pending: await store.loadPending(),
-            idleMinutes: (await config.getConfig()).idleMinutes,
             pushPreview: (await config.getConfig()).pushPreview,
             rethinkOnInterrupt: styleSettings((await store.loadTexts()).style).rethink,
             lastAgentAt: presence().lastAgentAt,
@@ -718,7 +717,7 @@ const routes = {
     "POST /api/chat": async (body) => {
         if (!away.isActiveClient(body?.clientId)) throw new Error("แชทนี้เปิดใช้งานอยู่ที่อื่น");
         await profiles.dailySnapshot().catch(() => {});
-        const context = { activity: String(body?.activity ?? ""), readAgoMs: Number(body?.readAgoMs ?? 0), waitedMs: Number(body?.waitedMs ?? 0) };
+        const context = { activity: String(body?.activity ?? ""), waitedMs: Number(body?.waitedMs ?? 0) };
         return { ...(await replyToPending(body?.ids, context)), status: await statusPayload() };
     },
 
@@ -779,7 +778,6 @@ const routes = {
         if (!away.isActiveClient(body?.clientId)) return { bubbles: [], notes: [] };
         return { ...pushIfAway(announce(await afterthought())), status: await statusPayload() };
     },
-    "POST /api/nudge": async (body) => ({ ...pushIfAway(announce(await nudge(Number(body?.minutes ?? 15)))), status: await statusPayload() }),
 
     // What she said that this page hasn't shown yet (after a locked screen or a dropped connection)
     // The feed of the chat this request is pinned to (the page's ?profile= only picks among this user's own chats)
@@ -1152,10 +1150,10 @@ away.startAwayScheduler(awayPing, {
     planReply,
     pending: store.loadPending,
     reply: (ids, context) => replyToPending(ids, context),
-    // She texted first, or remembered something, while nobody was looking: open pages and phones hear it
+    // She texted first, or remembered something: open pages show it, and phones hear it unless the chat is on screen
     onAgentMessage: (bubbles) => {
         live.publish({ type: "say", bubbles });
-        return pushMessage(bubbles);
+        return isWatching() ? null : pushMessage(bubbles);
     },
 });
 portable.startBackupScheduler();

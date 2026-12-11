@@ -53,7 +53,9 @@ test("daily cap and off switch still hold", () => {
 });
 
 test("the follow-up note says her text is still unanswered", () => {
-    assert.match(awayPingNote(5), /ไม่ได้เปิดแชท/);
+    assert.match(awayPingNote(5), /ไม่ได้คุยกัน/);
+    // She can't know whether the app is open
+    assert.doesNotMatch(awayPingNote(5), /เปิดแชท|อยู่ในแชท/);
     assert.match(awayPingNote(30, 1, 22 * H), /ยังไม่ได้รับคำตอบ/);
     assert.match(awayPingNote(60, 2, 40 * H), /3 วัน|2 วัน/);
     assert.match(awayPingNote(60, 2, 40 * H), /ห่วง/);
