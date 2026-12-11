@@ -15,6 +15,12 @@ const URGENT = /เดี๋ยว|รอก่อน|หยุด|ช่วย|
 const LONG_CHARS = 25;
 const SHORT_CHARS = 12;
 
+/** A laugh, an emoji, an "ok": nothing that changes what she was going to say */
+export function isFiller(text) {
+    const raw = String(text ?? "").trim();
+    return !raw || EMOJI_ONLY.test(raw) || FILLER.test(raw);
+}
+
 /**
  * @param {string} text the message as sent, may hold [รูป:..] or [ตอบกลับ ".."]
  * @returns {boolean} true when she should stop typing and look at it

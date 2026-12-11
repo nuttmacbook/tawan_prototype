@@ -56,7 +56,7 @@ const PLAN = { readMs: 1000, laterMs: 0, activity: "", thinkMs: 500, typingCps: 
 function setup({ replies = [], plan = PLAN, brainMs = 2000, settings = {} } = {}) {
     const clock = fakeClock();
     const log = [];
-    const calls = { chat: [], cut: [], read: [], nudge: 0 };
+    const calls = { chat: [], cut: [], read: [] };
     const queue = [ ...replies ];
     let shown = 0;
 
@@ -65,10 +65,6 @@ function setup({ replies = [], plan = PLAN, brainMs = 2000, settings = {} } = {}
         read: async (ids) => calls.read.push(ids),
         cut: async (n, bubbles) => calls.cut.push({ n, bubbles }),
         greet: async () => ({ bubbles: [] }),
-        nudge: async () => {
-            calls.nudge++;
-            return { bubbles: [ "ทักนะ" ] };
-        },
         chat: async (ids) => {
             calls.chat.push(ids);
             await clock.timers.sleep(brainMs);
@@ -98,7 +94,7 @@ function setup({ replies = [], plan = PLAN, brainMs = 2000, settings = {} } = {}
         api,
         ui,
         timers: clock.timers,
-        settings: () => ({ clientId: "c1", idleMinutes: 0, rethinkOnInterrupt: false, showNotes: false, ...settings }),
+        settings: () => ({ clientId: "c1", rethinkOnInterrupt: false, showNotes: false, ...settings }),
     });
     const bubbles = () => log.filter(([ k ]) => k === "bubble").map(([ , text ]) => text);
     return { engine, clock, log, calls, bubbles };
@@ -117,8 +113,8 @@ test("an important message stops her after the bubble she's typing", async () =>
     const reply = { bubbles: [ "วันนี้ไปตลาดมา", "เจอขนมครกเจ้าเดิม", "อร่อยมาก" ] };
     const { engine, clock, calls, bubbles } = setup({ replies: [ reply, { bubbles: [ "ว่างดิ" ] } ] });
     engine.add({ id: "a", text: "ไปไหนมา" });
-    // Read 1s + think 0.5s + brain 2s: her first bubble appears at 3.5s, and by 4.5s she's typing the second
-    await clock.run(4500);
+    // Read 1s + think 0.5s + brain 2s, then 1.4s typing: her first bubble appears at 4.9s, and by 6s she's typing the second
+    await clock.run(6000);
     assert.deepEqual(bubbles(), [ "วันนี้ไปตลาดมา" ]);
 
     engine.add({ id: "b", text: "เดี๋ยว พรุ่งนี้ว่างป่ะ" });
@@ -134,6 +130,7 @@ test("a laugh doesn't stop her; she finishes, then answers it", async () => {
     const { engine, clock, calls, bubbles } = setup({ replies: [ reply ] });
     engine.add({ id: "a", text: "เล่ามา" });
     await clock.run(4500);
+    assert.deepEqual(bubbles(), [ "หนึ่ง" ]);
     engine.add({ id: "b", text: "555" });
     await clock.run(30000);
     assert.deepEqual(calls.cut, []);
@@ -192,14 +189,46 @@ test("a failed reply marks the message and doesn't leave her stuck", async () =>
     assert.deepEqual(calls.chat, [ [ "a" ], [ "b" ] ]);
 });
 
-test("a message sent while she nudges you gets answered after", async () => {
-    const { engine, clock, calls } = setup({ settings: { idleMinutes: 1 } });
-    engine.armIdle();
-    await clock.run(60000 + 100);
-    engine.add({ id: "a", text: "อยู่นี่" });
+test("no typing dots while the brain thinks: they show for as long as typing the bubble takes", async () => {
+    const { engine, clock, log } = setup({ replies: [ { bubbles: [ "ไปกินข้าวกับแม่มา" ] } ] });
+    engine.add({ id: "a", text: "ไปไหนมา" });
+    // Read 1s + think 0.5s + brain 2s: no dots yet
+    await clock.run(3400);
+    assert.equal(log.some(([ k ]) => k === "typing"), false);
+    // 17 characters at 10 a second
+    await clock.run(1000);
+    assert.deepEqual(log.filter(([ k ]) => k === "typing").map(([ , on ]) => on), [ true ]);
+    await clock.run(1000);
+    assert.ok(log.some(([ k ]) => k === "bubble"));
+});
+
+test("you add more while she's still thinking: she answers everything together (not after a laugh)", async () => {
+    const more = setup({ settings: { rethinkOnInterrupt: true }, replies: [ { bubbles: [ "สวัสดี" ] }, { bubbles: [ "อ๋อ กินข้าวมาหรอ" ] } ] });
+    more.engine.add({ id: "a", text: "หวัดดี" });
+    await more.clock.run(2000);
+    more.engine.add({ id: "b", text: "เพิ่งกินข้าวเสร็จ" });
+    await more.clock.run(30000);
+    assert.deepEqual(more.calls.cut, [ { n: 0, bubbles: [ "สวัสดี" ] } ]);
+    assert.deepEqual(more.bubbles(), [ "อ๋อ กินข้าวมาหรอ" ]);
+
+    const laugh = setup({ settings: { rethinkOnInterrupt: true }, replies: [ { bubbles: [ "สวัสดี" ] }, { bubbles: [ "ขำไร" ] } ] });
+    laugh.engine.add({ id: "a", text: "หวัดดี" });
+    await laugh.clock.run(2000);
+    laugh.engine.add({ id: "b", text: "555" });
+    await laugh.clock.run(30000);
+    assert.deepEqual(laugh.calls.cut, []);
+    assert.deepEqual(laugh.bubbles(), [ "สวัสดี", "ขำไร" ]);
+});
+
+test("a typo she took back is followed by the right one even if you write meanwhile", async () => {
+    const { engine, clock, bubbles } = setup({ replies: [ { bubbles: [ "ไปตลด", "ไปตลาด", "ซื้อขนม" ], unsend: [ 0 ] }, { bubbles: [ "ได้ดิ" ] } ] });
+    engine.add({ id: "a", text: "ไปไหน" });
+    // First bubble at ~4.1s, then she takes it back; write something important then
+    await clock.run(4300);
+    engine.add({ id: "b", text: "เดี๋ยวนะ พรุ่งนี้ว่างมั้ย" });
     await clock.run(30000);
-    assert.equal(calls.nudge, 1);
-    assert.deepEqual(calls.chat, [ [ "a" ] ]);
+    assert.deepEqual(bubbles().slice(0, 2), [ "ไปตลด", "ไปตลาด" ]);
+    assert.equal(bubbles().includes("ซื้อขนม"), false);
 });
 
 test("rethink (when turned on) drops a reply only once in a row", async () => {
@@ -227,7 +256,6 @@ test("afterthought: a few minutes after her reply she adds something, unless you
             read: async () => {},
             cut: async () => {},
             greet: async () => ({ bubbles: [] }),
-            nudge: async () => ({ bubbles: [] }),
             chat: async () => ({ bubbles: [ "โอเค" ], afterthoughtInMs: 5 * 60000 }),
             afterthought: async () => {
                 asked++;
@@ -244,7 +272,7 @@ test("afterthought: a few minutes after her reply she adds something, unless you
             unsendBubble: () => {},
         },
         timers: clock.timers,
-        settings: () => ({ clientId: "c1", idleMinutes: 0, rethinkOnInterrupt: false, showNotes: false }),
+        settings: () => ({ clientId: "c1", rethinkOnInterrupt: false, showNotes: false }),
     });
 
     const quiet = make();
@@ -273,7 +301,6 @@ test("hidden tab: her reply is shown at once, without typing delays", async () =
             read: async () => {},
             cut: async () => {},
             greet: async () => ({ bubbles: [] }),
-            nudge: async () => ({ bubbles: [] }),
             chat: async () => ({ bubbles: [ "ยาวมากกกกกกกกกกกกกกกกกกกกกกกกกกกกกกกก", "อีกอันนึงก็ยาวนะะะะะะะะะะะะะะะะะะะะ" ] }),
         },
         ui: {
@@ -287,7 +314,7 @@ test("hidden tab: her reply is shown at once, without typing delays", async () =
             unsendBubble: () => {},
         },
         timers: clock.timers,
-        settings: () => ({ clientId: "c1", idleMinutes: 0, rethinkOnInterrupt: false, showNotes: false }),
+        settings: () => ({ clientId: "c1", rethinkOnInterrupt: false, showNotes: false }),
     });
     engine.add({ id: "a", text: "เล่ามา" });
     // Read 1s + think 0.5s; no typing time for ~70 characters at 10/s

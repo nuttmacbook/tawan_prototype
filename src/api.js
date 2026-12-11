@@ -41,7 +41,6 @@ export const api = {
     restore: (id) => call("/api/logic/restore", { id }),
     restart: (backupId) => call("/api/restart", { backupId }),
     greet: () => call("/api/greet", {}),
-    nudge: (minutes) => call("/api/nudge", { minutes }),
     afterthought: (clientId) => call("/api/afterthought", { clientId }),
     events: (after, profile) => call(`/api/events?after=${encodeURIComponent(after)}&profile=${encodeURIComponent(profile ?? "")}`),
     reset: () => call("/api/reset", {}),

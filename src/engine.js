@@ -3,11 +3,12 @@
  * It knows nothing about the page: everything it shows goes through `ui`, every wait through `timers`,
  * so tests can run it in Node with a fake clock.
  */
-import { shouldInterrupt } from "./interrupt.js";
+import { shouldInterrupt, isFiller } from "./interrupt.js";
 
-const MAX_NUDGES = 2;
-const USER_TYPING_GRACE_MS = 2500;   // she waits this long after your last keystroke before replying
+// Half the time you send more than one message in a row; she waits for you to finish before answering
+const USER_TYPING_GRACE_MS = 4000;   // she waits this long after your last keystroke before replying
 const MAX_WAIT_FOR_USER_MS = 30000;
+const MAX_TYPING_MS = 20000;         // one bubble never takes longer than this to type
 const SKIP_POLL_MS = 250;
 const FALLBACK_PLAN = { readMs: 1500, laterMs: 0, activity: "", thinkMs: 800, typingCps: 6, pauseMs: [ 400, 1200 ], reasons: [ "ไม่ได้แผนจากเซิร์ฟเวอร์" ] };
 
@@ -21,9 +22,9 @@ const realTimers = {
 
 /**
  * @param {object} deps
- * @param {object} deps.api the server calls: pacing, read, chat, cut, nudge, greet
+ * @param {object} deps.api the server calls: pacing, read, chat, cut, greet, afterthought
  * @param {object} deps.ui what the page does: see main.js for the full list
- * @param {() => { clientId: string, idleMinutes: number, rethinkOnInterrupt: boolean, showNotes: boolean }} deps.settings read live
+ * @param {() => { clientId: string, rethinkOnInterrupt: boolean, showNotes: boolean }} deps.settings read live
  * @param {object} [deps.timers] now, sleep, random, setTimeout, clearTimeout
  */
 export function createEngine({ api, ui, settings, timers = realTimers }) {
@@ -41,10 +42,11 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
         seq: 0,
         // Set when you send something worth stopping for while she's typing (see interrupt.js)
         isInterrupted: false,
+        // You added something (not just "555") while she was still thinking, before her first bubble
+        hasMoreBeforeFirst: false,
+        hasShownFirst: false,
         // The last reply was dropped to think again; the next one is shown whatever happens
         hasRethought: false,
-        nudges: 0,
-        idleTimer: null,
         afterTimer: null,
         // Until then she's away from her phone (shower, asleep): the header shows when she was last on
         offlineUntil: 0,
@@ -99,13 +101,14 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
     /* ------------------------------------ her typing */
 
     /**
-     * Shows her reply one bubble at a time. Typing time follows the plan's speed;
-     * time already spent waiting for the server counts as typing for the first bubble.
+     * Shows her reply one bubble at a time. The dots appear when she starts typing a bubble and last as long
+     * as typing it takes at the plan's speed, so "555" is quick and a long message takes a while.
+     * (Waiting for the brain isn't typing: before that she's just read your message.)
      * Between bubbles she glances at the chat: if you've sent something worth stopping for,
      * she doesn't type the rest, looks for a moment, and returns how many bubbles she showed.
      * @returns {Promise<number>} bubbles shown
      */
-    async function speak(result, plan, startedAt = t.now()) {
+    async function speak(result, plan) {
         if (settings().showNotes) ui.append("notes", result?.notes ?? []);
         const bubbles = Array.isArray(result?.bubbles) ? result.bubbles : [];
         const unsend = new Set(Array.isArray(result?.unsend) ? result.unsend : []);
@@ -117,19 +120,22 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
         const nap = (ms) => (isHidden() ? Promise.resolve() : t.sleep(ms));
 
         for (const [ i, text ] of bubbles.entries()) {
-            let typingMs = Math.min(9000, Math.max(600, (text.length / cps) * 1000));
+            let typingMs = Math.min(MAX_TYPING_MS, Math.max(600, (Array.from(text).length / cps) * 1000));
 
-            if (i === 0 && result?.hesitate && canAnimate) {
-                // Started typing, stopped, thought again, and started over
-                ui.setTyping(false);
-                await nap(between([ 1500, 4000 ]));
+            if (i === 0) {
                 ui.setTyping(true);
-            } else if (i === 0) {
-                typingMs -= t.now() - startedAt;
+                if (result?.hesitate && canAnimate) {
+                    // Started typing, stopped, thought again, and started over
+                    await nap(between([ 1200, 3000 ]));
+                    ui.setTyping(false);
+                    await nap(between([ 1500, 4000 ]));
+                    ui.setTyping(true);
+                }
             } else {
                 ui.setTyping(false);
                 glance();
-                if (s.isInterrupted) {
+                // A typo she took back is always followed by the right one, even if you wrote meanwhile
+                if (s.isInterrupted && !unsend.has(i - 1)) {
                     // The dots go away while she reads, like a person who stopped mid-thought
                     await t.sleep(between([ 900, 2200 ]));
                     ui.renderStatus(result?.status);
@@ -151,6 +157,7 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
             if (canAnimate) await nap(typingMs);
             ui.setTyping(false);
             const shown = ui.showBubble(text);
+            s.hasShownFirst = true;
             ui.markSeen();
 
             if (unsend.has(i)) {
@@ -207,15 +214,12 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
         // Answered already (the server did it while this tab slept): no "read but busy" for nothing
         if (!s.pending.length) {
             ui.setPresence();
-            armIdle();
             return;
         }
         s.isReplying = true;
-        stopIdle();
 
         const firstSentAt = Math.min(...s.pending.map((m) => m.sentAt));
         glance();
-        const readAt = t.now();
         ui.markSeen();
         ui.setPresence("online");
 
@@ -243,20 +247,20 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
         const batch = s.pending.splice(0);
         // Only what you send from here on can make her stop typing; this batch is what she's answering
         s.isInterrupted = false;
+        s.hasMoreBeforeFirst = false;
+        s.hasShownFirst = false;
         if (!batch.length) {
             s.isReplying = false;
             return;
         }
 
+        // Reading and thinking: "อ่านแล้ว" and online, but no dots until she actually types
         await t.sleep(plan.thinkMs);
-        ui.setTyping(true);
-        const startedAt = t.now();
 
         try {
             const result = await api.chat(batch.map((m) => m.id), {
                 clientId: settings().clientId,
                 activity: plan.activity,
-                readAgoMs: Number(plan?.laterMs) > 0 ? t.now() - readAt : 0,
                 waitedMs: t.now() - firstSentAt,
             });
             // Her reaction lands on the last message of the batch, like a long-press heart
@@ -264,19 +268,19 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
             // Already answered elsewhere (while the screen was locked): the live update shows it
             if (!result?.bubbles?.length && !result?.alreadyAnswered) ui.append("state", result?.reaction ? `${result.reaction} กดรีแอคแทนการตอบ` : "🙊 อ่านแล้วไม่ตอบ");
 
-            // Optional (style.md "คิดใหม่เมื่อถูกพิมพ์แทรก"): you wrote something important before her first bubble
-            // appeared, so she drops this answer and replies to everything together. Costs one more brain call.
+            // On by default (style.md "คิดใหม่เมื่อถูกพิมพ์แทรก"): you added something before her first bubble
+            // appeared, so she drops this answer and replies to everything together, instead of answering
+            // your first message as if the rest didn't exist. Costs one more brain call.
             // Once in a row at most: a stream of messages shouldn't throw away reply after reply
-            if (s.isInterrupted && settings().rethinkOnInterrupt && !s.hasRethought && result?.bubbles?.length) {
+            if ((s.isInterrupted || s.hasMoreBeforeFirst) && settings().rethinkOnInterrupt && !s.hasRethought && result?.bubbles?.length) {
                 s.hasRethought = true;
-                ui.setTyping(false);
                 glance();
                 await cutReply(result, 0);
                 ui.renderStatus(result?.status);
                 return;
             }
             s.hasRethought = false;
-            await cutReply(result, await speak(result, plan, startedAt));
+            await cutReply(result, await speak(result, plan));
             armAfterthought(Number(result?.afterthoughtInMs ?? 0));
         } catch (err) {
             ui.setTyping(false);
@@ -284,10 +288,10 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
         } finally {
             s.isReplying = false;
             s.isInterrupted = false;
+            s.hasMoreBeforeFirst = false;
             // She's still in the chat when she finishes, so she sees what you sent meanwhile
             if (!s.isAway) glance();
             ui.setPresence();
-            armIdle();
             // Anything you sent while she was busy or typing gets its own turn now
             if (s.pending.length) schedule();
         }
@@ -295,7 +299,7 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
 
     /* ------------------------------------ she talks first */
 
-    /** "เห้ย ลืมบอก": the server picked a moment a few minutes after her reply; the page asks then */
+    /** Something she adds on her own if the chat goes quiet: the server picked the moment after her reply; the page asks then */
     function armAfterthought(ms) {
         stopAfterthought();
         if (!(ms > 0) || !api.afterthought) return;
@@ -309,17 +313,13 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
                 s.isInterrupted = false;
                 // You wrote while she looked at the time: answer that instead
                 const result = plan.isAsleep || s.pending.length ? null : await api.afterthought(settings().clientId);
-                if (result?.bubbles?.length) {
-                    ui.setTyping(true);
-                    await cutReply(result, await speak(result, plan, t.now()));
-                }
+                if (result?.bubbles?.length) await cutReply(result, await speak(result, plan));
             } catch (err) {
                 console.error(err);
             } finally {
                 s.isReplying = false;
                 s.isInterrupted = false;
                 ui.setPresence();
-                armIdle();
                 if (s.pending.length) schedule();
             }
         }, ms);
@@ -330,45 +330,10 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
         s.afterTimer = null;
     }
 
-    function stopIdle() {
-        t.clearTimeout(s.idleTimer);
-        s.idleTimer = null;
-    }
-
-    /** After a quiet while she may nudge you, up to MAX_NUDGES times in a row */
-    function armIdle() {
-        stopIdle();
-        const minutes = Number(settings().idleMinutes);
-        if (!(minutes > 0) || s.nudges >= MAX_NUDGES) return;
-
-        s.idleTimer = t.setTimeout(async () => {
-            s.idleTimer = null;
-            if (s.isReplying || s.isReading || s.pending.length) return armIdle();
-            s.nudges++;
-            s.isReplying = true;
-            try {
-                const plan = await getPlan([]);
-                s.isInterrupted = false;
-                // You wrote meanwhile: answer that instead of nudging
-                const result = plan.isAsleep || s.pending.length ? null : await api.nudge(minutes * s.nudges);
-                if (result?.bubbles?.length) {
-                    ui.setTyping(true);
-                    await cutReply(result, await speak(result, plan, t.now()));
-                }
-            } catch (err) {
-                console.error(err);
-            } finally {
-                s.isReplying = false;
-                s.isInterrupted = false;
-                ui.setPresence();
-                armIdle();
-                // A message sent while she was nudging waited for her to finish; answer it now
-                if (s.pending.length) schedule();
-            }
-        }, minutes * 60000);
-    }
-
-    /** When you open the chat she may say hi, unless she's asleep or has your messages to answer */
+    /**
+     * When the page opens: messages left waiting get answered, and in a brand-new chat she says hello first.
+     * (She can't know you opened the app, so that's the only time opening it makes her talk.)
+     */
     async function greet() {
         s.isReplying = true;
         try {
@@ -377,8 +342,7 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
             const result = plan.isAsleep || s.pending.length ? null : await api.greet();
             if (result?.bubbles?.length) {
                 await t.sleep(plan.thinkMs);
-                ui.setTyping(true);
-                await cutReply(result, await speak(result, plan, t.now()));
+                await cutReply(result, await speak(result, plan));
             }
         } catch (err) {
             ui.setTyping(false);
@@ -387,7 +351,6 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
             s.isReplying = false;
             s.isInterrupted = false;
             ui.setPresence();
-            armIdle();
             if (s.pending.length) schedule();
         }
     }
@@ -398,8 +361,6 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
         state: s,
         speak,
         glance,
-        armIdle,
-        stopIdle,
         stopAfterthought,
         greet,
         schedule,
@@ -413,8 +374,8 @@ export function createEngine({ api, ui, settings, timers = realTimers }) {
             stopAfterthought();
             if (!isRead) ui.setReceipts([ id ], "ส่งแล้ว");
             if (s.isReplying && !s.isAway && shouldInterrupt(text)) s.isInterrupted = true;
-            s.nudges = 0;
-            if (!s.isReplying) stopIdle();
+            // Still thinking about your last message: anything more than a laugh changes what she'll say
+            if (s.isReplying && !s.isAway && !s.hasShownFirst && !isFiller(text)) s.hasMoreBeforeFirst = true;
             schedule();
         },
 

@@ -4,7 +4,7 @@ import { loadSettings, saveSettings, currentKey, currentUser, pinProfile, getAct
 import { getConfig } from "./config.js";
 import { maybeRefresh, dayKind } from "./world.js";
 import { maybeReview } from "./coach.js";
-import { complete, afterthought, isAfterthoughtDue } from "./brain.js";
+import { complete, afterthought, isAfterthoughtDue, presence, openWorry } from "./brain.js";
 
 /* ------------------------------------ config */
 
@@ -16,6 +16,9 @@ const PAGE_CLOSED_AFTER_MS = 3 * 60000;
 // The page beats every 15 s while it's on screen. A locked phone often can't say "hidden" first
 // (the page is frozen), so two missed beats already count as nobody looking
 const VIEW_STALE_MS = 40000;
+// A follow-up she planned is asked for by the open page itself (with typing dots); the scheduler
+// only takes it over from an open page that missed it
+const PAGE_GRACE_MS = 90000;
 // When answering fails (brain not logged in, offline), wait longer each time instead of
 // starting Claude every minute and burning through the quota
 const RETRY_BASE_MS = 2 * 60000;
@@ -23,7 +26,11 @@ const RETRY_MAX_MS = 60 * 60000;
 // No answer yet: a friend texts once, asks again the next day, checks in once more, then waits.
 // Hours since her last unanswered text before each follow-up (the first one uses awayPingHours)
 const FOLLOW_UP_HOURS = [ 20, 44 ];
-const MAX_UNANSWERED = 1 + FOLLOW_UP_HOURS.length;
+// Worried about you (you said something that sounded like you might hurt yourself): she checks on you
+// after about 2 hours of quiet, then about 12, 24 and 48 hours after you went quiet
+const WORRY_FIRST_HOURS = 2;
+const WORRY_FOLLOW_UP_HOURS = [ 10, 12, 24 ];
+const WORRY_CHANCE_PER_CHECK = 1 / 8;
 
 /* ------------------------------------ presence */
 
@@ -81,7 +88,7 @@ async function answerWhileClosed({ planReply, pending, reply }) {
     if (Date.now() < failure.until) return false;
     const list = await pending();
     if (!list.length) return false;
-    const plan = await planReply({ texts: list.map((m) => m.text) });
+    const plan = await planReply({ texts: list.map((m) => m.text), ...presence() });
     if (plan.isAsleep) return false;
     const oldest = Math.min(...list.map((m) => m.sentAt));
     if (Date.now() - oldest < plan.readMs + Number(plan.laterMs ?? 0)) return false;
@@ -108,10 +115,11 @@ async function answerWhileClosed({ planReply, pending, reply }) {
 
 /**
  * Whether she may text first now. Exported for tests.
- * @param {{ log?: object, lastSeen: number | null, awayHours: number, maxPerDay: number, now?: number }} input
+ * @param {{ log?: object, lastSeen: number | null, awayHours: number, maxPerDay: number, now?: number, followUps?: number[] }} input
+ *   followUps: hours after her last unanswered text before each next one
  * @returns {null | { quietHours: number, unanswered: number, sinceLastMs: number | null, count: number }}
  */
-export function pingDue({ log = {}, lastSeen, awayHours, maxPerDay, now = Date.now() }) {
+export function pingDue({ log = {}, lastSeen, awayHours, maxPerDay, now = Date.now(), followUps = FOLLOW_UP_HOURS }) {
     if (lastSeen == null || !(awayHours > 0) || !(maxPerDay > 0)) return null;
     const day = new Date(now).toLocaleDateString("sv-SE");
     const count = log?.date === day ? Number(log?.count ?? 0) : 0;
@@ -122,15 +130,16 @@ export function pingDue({ log = {}, lastSeen, awayHours, maxPerDay, now = Date.n
     const lastAt = Number(log?.lastAt ?? 0);
     // Her texts since you last spoke; older logs without the counter had at most one
     const unanswered = lastAt > lastSeen ? Math.max(1, Number(log?.unanswered ?? 1)) : 0;
-    if (unanswered >= MAX_UNANSWERED) return null;
-    const waitHours = unanswered ? Math.max(awayHours, FOLLOW_UP_HOURS[unanswered - 1]) : awayHours;
+    if (unanswered >= 1 + followUps.length) return null;
+    const waitHours = unanswered ? Math.max(awayHours, followUps[unanswered - 1]) : awayHours;
     if (lastAt && now - lastAt < waitHours * 3600000) return null;
     return { quietHours, unanswered, sinceLastMs: unanswered ? now - lastAt : null, count };
 }
 
 /**
- * Every minute: if the chat is closed, you've been quiet for hours, she's awake,
- * she may send you something; unanswered, she follows up at most twice, a day or so apart.
+ * Every minute: if you've been quiet for hours and she's awake, she may send you something;
+ * unanswered, she follows up at most twice, a day or so apart. Whether you have the app open doesn't
+ * matter: a real person can't see that. brain.js caps all her unanswered texts together.
  * @param {(hours: number, info: { unanswered: number, sinceLastMs: number | null }) => Promise<{ bubbles: string[] }>} send the brain's awayPing
  * @param {{ planReply: Function, pending: Function, reply: Function }} [deps] used to answer messages left waiting
  */
@@ -169,28 +178,37 @@ export function startAwayScheduler(send, deps) {
             if (await isOwnerNow()) maybeReview(complete);
             // On screen right now: the page paces her replies. Hidden or locked: the server takes over,
             // so a reply isn't stuck in a frozen tab and you get the notification
-            if (isOnScreen && isBeingViewed()) return;
-            if (deps && (await answerWhileClosed(deps))) return;
-            // You closed the chat right after talking: what she remembers later still reaches you
-            if (isAfterthoughtDue() && !(await planReply({ texts: [] })).isAsleep) {
+            const isViewing = isOnScreen && isBeingViewed();
+            if (!isViewing && deps && (await answerWhileClosed(deps))) return;
+            // Messages of yours still waiting come first, wherever they're being answered
+            if ((await deps?.pending?.().catch(() => []))?.length) return;
+            const isAsleep = async () => (await planReply({ texts: [], ...presence() })).isAsleep;
+            // A follow-up she planned after her last reply reaches you even if you closed the chat
+            if (isAfterthoughtDue(isViewing ? PAGE_GRACE_MS : 0)) {
+                if (await isAsleep()) return;
                 const later = await afterthought();
                 if (later?.bubbles?.length) await deps?.onAgentMessage?.(later.bubbles.filter((_, i) => !(later.unsend ?? []).includes(i)));
                 return;
             }
             const { awayPingHours: AWAY_HOURS, awayPerDay: MAX_PER_DAY } = await getConfig();
             // 0 really means off (it used to fall back to 4 hours)
-            if (!(AWAY_HOURS > 0) || !(MAX_PER_DAY > 0) || Math.random() > CHANCE_PER_CHECK) return;
+            if (!(AWAY_HOURS > 0) || !(MAX_PER_DAY > 0)) return;
+            // Worried about you: sooner, more often, and even on a day she's out or busy
+            const isWorried = Boolean(await openWorry());
+            if (Math.random() > (isWorried ? WORRY_CHANCE_PER_CHECK : CHANCE_PER_CHECK)) return;
 
             const id = currentKey();
             const settings = await loadSettings();
             const log = settings?.awayPings?.[id] ?? {};
             const state = await loadState();
-            const due = pingDue({ log, lastSeen: state.lastSeen, awayHours: AWAY_HOURS, maxPerDay: MAX_PER_DAY });
+            const due = isWorried
+                ? pingDue({ log, lastSeen: state.lastSeen, awayHours: WORRY_FIRST_HOURS, maxPerDay: MAX_PER_DAY + 2, followUps: WORRY_FOLLOW_UP_HOURS })
+                : pingDue({ log, lastSeen: state.lastSeen, awayHours: AWAY_HOURS, maxPerDay: MAX_PER_DAY });
             if (!due) return;
 
-            if ((await planReply({ texts: [] })).isAsleep) return;
+            if (await isAsleep()) return;
             // Out all day or swamped: she isn't the one who texts first today
-            if ([ "busy", "away", "moody" ].includes(await dayKind())) return;
+            if (!isWorried && [ "busy", "away", "moody" ].includes(await dayKind())) return;
 
             const result = await send(due.quietHours, { unanswered: due.unanswered, sinceLastMs: due.sinceLastMs });
             if (!result?.bubbles?.length) return;

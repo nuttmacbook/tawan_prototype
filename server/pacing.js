@@ -2,13 +2,13 @@ import { loadState } from "./mood.js";
 import { loadTexts } from "./store.js";
 import { currentId, currentKey } from "./profiles.js";
 import { todayActivities, dayKind } from "./world.js";
+import { SERIOUS } from "./humanize.js";
 
 /* ------------------------------------ config */
 
 // Every timing rule lives here so it can be tuned (also from editlogic mode)
 // The activity name for a message she read and simply forgot to answer (brain.js words her apology)
 export const FORGOT = "อ่านแล้วลืมตอบ";
-const SERIOUS = /เศร้า|ร้องไห้|ไม่ไหว|อยากตาย|ไม่อยากอยู่|ทำร้ายตัวเอง|เครียดมาก|ป่วย|โรงพยาบาล|ด่วน|ช่วยด้วย/;
 
 const PACING = {
     forgetChance: 0.04,       // now and then she reads, means to answer, and forgets for a while
@@ -16,16 +16,23 @@ const PACING = {
     readCps: 18,              // how fast she reads the user's messages (characters per second)
     typingCps: 6,             // default typing speed, overridden by "ความเร็วพิมพ์" in persona.md
     inChatWindowMs: 120000,   // replied or read within this window = still holding the phone
+    warmWindowMs: 20 * 60000, // talked within this window = the conversation is still going
     readInChatMs: [ 800, 3500 ],
     readAwayMs: [ 8000, 40000 ],
-    readAsleepMs: [ 45000, 120000 ],
     thinkMs: [ 500, 2200 ],
     pauseBetweenMs: [ 350, 1400 ],
     jitter: 0.25,             // ±25% randomness so it never feels mechanical
     maxReadMs: 150000,
     wakeHour: 10,             // defaults when persona.md has no "เวลาตื่น"/"เวลานอน"
     sleepHour: 2,
-    busyInChatScale: 0.35,    // mid-conversation she's less likely to wander off
+    // Each day she goes to bed, and first picks up her phone in the morning, at a slightly different time
+    bedJitterHours: [ -0.75, 1 ],
+    wakeJitterHours: [ -0.25, 1.5 ],
+    stayUpHours: 1.5,         // a conversation can keep her up past bedtime this long; then she falls asleep
+    goodnightGraceMs: 3 * 60000, // after saying goodnight she still glances at the phone this long
+    busyInChatScale: 0.1,     // mid-conversation she rarely wanders off, and says so first when she does
+    busyEveryMs: 60 * 60000,  // at most one new activity an hour: nobody is called away every few minutes
+    leaveAfterMs: 2 * 60000,  // when she has to go mid-conversation, she answers first, then goes
     maxBusyMs: 25 * 60000,
 };
 
@@ -77,33 +84,61 @@ export function parseActivities(persona) {
     return rows;
 }
 
-/** What each character is doing right now; lives for this server run so later messages wait for the same activity */
+/**
+ * What each character is doing right now; lives for this server run so later messages wait for the same activity.
+ * One per character, not per chat: when she's in the shower, she's in the shower for everyone.
+ * announceTo: the chat she was talking in when she had to go; she tells that person first (see takeLeaving)
+ */
 const doing = new Map();
+/** When each character last started something, so she isn't called away again a few minutes later */
+const lastBusy = new Map();
 
 const inHours = (hour, ranges) => ranges.some(([ from, to ]) => hour >= from && hour < to);
 
 /**
  * Keeps the ongoing activity, or maybe starts a new one.
- * @returns {{ name: string, until: number, phoneAway: boolean } | null}
+ * @returns {{ name: string, until: number, phoneAway: boolean, announceTo: string, announced: boolean } | null}
  */
-function activityAt(now, { hour, isInChat, isAsleep, lonely, activities }) {
+function activityAt(now, { hour, isWarm, isAsleep, isSerious, lonely, activities }) {
     const id = currentId();
     const current = doing.get(id);
     if (current && now < current.until) return current;
     doing.delete(id);
-    if (isAsleep) return null;
+    // Never while you sound like you need her
+    if (isAsleep || isSerious) return null;
+    if (now - (lastBusy.get(id) ?? 0) < PACING.busyEveryMs) return null;
 
-    // Lonely means she keeps the phone close; chatting means she's less likely to wander off
-    const scale = (isInChat ? PACING.busyInChatScale : 1) * (lonely >= 6 ? 0.5 : 1);
+    // Lonely means she keeps the phone close; mid-conversation she rarely wanders off
+    const scale = (isWarm ? PACING.busyInChatScale : 1) * (lonely >= 6 ? 0.5 : 1);
     for (const a of activities.filter((x) => inHours(hour, x.hours))) {
         if (Math.random() < a.chance * scale) {
             const ms = Math.min(PACING.maxBusyMs, between(a.minutes) * 60000);
-            const next = { name: a.name, until: now + ms, phoneAway: a.phoneAway };
+            // Mid-conversation she answers this message first and says she's going; her time away starts after that
+            const next = {
+                name: a.name,
+                until: now + ms + (isWarm ? PACING.leaveAfterMs : 0),
+                phoneAway: a.phoneAway,
+                announceTo: isWarm ? currentKey() : "",
+                announced: false,
+            };
             doing.set(id, next);
+            lastBusy.set(id, now);
             return next;
         }
     }
     return null;
+}
+
+/**
+ * The thing she has to go and do, if she still has to tell the person she's talking with.
+ * Called once she writes her reply: it's marked told, so it's said once.
+ * @returns {string} e.g. "อาบน้ำแต่งตัวอยู่", or ""
+ */
+export function takeLeaving(now = Date.now()) {
+    const busy = doing.get(currentId());
+    if (!busy || busy.announceTo !== currentKey() || busy.announced || now >= busy.until) return "";
+    busy.announced = true;
+    return busy.name;
 }
 
 const rolled = new Map();
@@ -150,37 +185,115 @@ export const isAsleepAt = (hour, { sleepHour, wakeHour }) => {
     return sleepHour < wakeHour ? hour >= sleepHour && hour < wakeHour : hour >= sleepHour || hour < wakeHour;
 };
 
+/** A number in [0, 1) that stays the same all day for one key, so her bedtime doesn't change every minute */
+function dayRand(key) {
+    let h = 2166136261;
+    for (const c of String(key)) {
+        h ^= c.codePointAt(0);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0) / 4294967296;
+}
+
+const spread = ([ lo, hi ], r) => lo + r * (hi - lo);
+const hourOf = (at) => {
+    const d = new Date(at);
+    return d.getHours() + d.getMinutes() / 60;
+};
+
+/**
+ * That day's bedtime and the moment she first looks at her phone in the morning, in hours (10.75 = 10:45).
+ * Both move a little from day to day, so she isn't up at exactly 10:00 every morning.
+ * @returns {{ bed: number, wake: number }}
+ */
+export function sleepTimes(at, habits, salt = "") {
+    const date = new Date(at).toLocaleDateString("sv-SE");
+    return {
+        bed: Math.max(0, habits.sleepHour + spread(PACING.bedJitterHours, dayRand(`${date}|${salt}|bed`))),
+        wake: Math.max(0, habits.wakeHour + spread(PACING.wakeJitterHours, dayRand(`${date}|${salt}|wake`))),
+    };
+}
+
+/** How long past her bedtime it is at `at`, in hours; 0 when she'd normally be awake */
+export function hoursPastBed(at, habits, salt = "") {
+    if (habits.sleepHour === habits.wakeHour) return 0;
+    const h = hourOf(at);
+    const { bed, wake } = sleepTimes(at, habits, salt);
+    if (!isAsleepAt(h, { sleepHour: bed, wakeHour: wake })) return 0;
+    return h >= bed ? h - bed : h + 24 - bed;
+}
+
+/** The first morning moment after `from` when she picks up her phone */
+export function nextWake(from, habits, salt = "") {
+    const d = new Date(from);
+    for (let day = 0; day < 3; day++) {
+        const base = new Date(d.getFullYear(), d.getMonth(), d.getDate() + day).getTime();
+        const at = base + sleepTimes(base, habits, salt).wake * 3600000;
+        if (at > from) return at;
+    }
+    return from + 12 * 3600000;
+}
+
+/** Hours from `at` until that day's bedtime */
+const toBedAt = (at, habits, salt) => (sleepTimes(at, habits, salt).bed - hourOf(at) + 24) % 24;
+
+/**
+ * Her own night, for the brain's notes: how far past bedtime it is, how soon bed is,
+ * and whether a message sent at `sentAt` waited through her sleep.
+ * @returns {Promise<{ pastBed: number, toBed: number, sleptThrough: boolean }>}
+ */
+export async function nightOf({ now = Date.now(), sentAt = now } = {}) {
+    const { persona } = await loadTexts();
+    const habits = personaHabits(persona);
+    if (habits.sleepHour === habits.wakeHour) return { pastBed: 0, toBed: 24, sleptThrough: false };
+    const salt = currentId();
+    const pastBed = hoursPastBed(now, habits, salt);
+    // Sent while she slept (or late, just before bed), and she has woken up since
+    const sleptThrough = now - sentAt > 2 * 3600000 && nextWake(sentAt, habits, salt) <= now &&
+        (hoursPastBed(sentAt, habits, salt) > 0 || toBedAt(sentAt, habits, salt) < 3);
+    return { pastBed, toBed: pastBed > 0 ? 0 : toBedAt(now, habits, salt), sleptThrough };
+}
+
 /* ------------------------------------ plan */
 
 /**
  * Decides how long she takes to see, think about and type a reply, like a real person would.
- * @param {{ texts?: string[], lastAgentAt?: number, lastReadAt?: number, now?: number }} input
- * @returns {Promise<{ readMs: number, laterMs: number, activity: string, thinkMs: number, typingCps: number, pauseMs: [number, number], isInChat: boolean, isAsleep: boolean, reasons: string[] }>}
+ * @param {{ texts?: string[], lastAgentAt?: number, lastReadAt?: number, sleptAt?: number, now?: number }} input
+ *   sleptAt: when she said goodnight and went to bed (brain.js), 0 if she's up
+ * @returns {Promise<{ readMs: number, laterMs: number, activity: string, thinkMs: number, typingCps: number, pauseMs: [number, number], isInChat: boolean, isWarm: boolean, isAsleep: boolean, reasons: string[] }>}
  */
-export async function planReply({ texts = [], lastAgentAt = 0, lastReadAt = 0, now = Date.now() } = {}) {
+export async function planReply({ texts = [], lastAgentAt = 0, lastReadAt = 0, sleptAt = 0, now = Date.now() } = {}) {
     const [ state, { persona } ] = await Promise.all([ loadState(), loadTexts() ]);
     const habits = personaHabits(persona);
+    const salt = currentId();
     const reasons = [];
     const hour = new Date(now).getHours();
     const chars = texts.join("").length;
+    const isSerious = SERIOUS.test(texts.join(" "));
 
-    const isInChat = now - Math.max(lastAgentAt, lastReadAt) < PACING.inChatWindowMs;
-    const isAsleep = !isInChat && isAsleepAt(hour, habits);
-    const isJustWoke = !isAsleep && hour >= habits.wakeHour && hour < habits.wakeHour + 1;
+    const lastTalk = Math.max(lastAgentAt, lastReadAt);
+    const isInChat = now - lastTalk < PACING.inChatWindowMs;
+    const isWarm = now - lastTalk < PACING.warmWindowMs;
+    // Past bedtime she's asleep, unless you're keeping her up in a conversation; even then not for long.
+    // Once she said goodnight, she puts the phone down and sleeps until morning.
+    const pastBed = hoursPastBed(now, habits, salt);
+    const wentToBed = sleptAt > 0 && now - sleptAt > PACING.goodnightGraceMs && now < nextWake(sleptAt, habits, salt);
+    const isAsleep = wentToBed || (pastBed > 0 && (!isWarm || pastBed > PACING.stayUpHours));
+    const { wake } = sleepTimes(now, habits, salt);
+    const isJustWoke = !isAsleep && hourOf(now) >= wake && hourOf(now) < wake + 1;
 
     // Where her phone is decides the base wait before "อ่านแล้ว"
     let readMs;
-    if (isInChat) {
+    if (isAsleep) {
+        readMs = 0;
+        reasons.push(wentToBed ? "บอกฝันดีแล้ว หลับอยู่" : `ช่วงนอน (ราว ${habits.sleepHour}:00–${habits.wakeHour}:00)`);
+    } else if (isInChat) {
         readMs = between(PACING.readInChatMs);
         reasons.push("ยังอยู่ในแชท");
-    } else if (isAsleep) {
-        readMs = between(PACING.readAsleepMs);
-        reasons.push(`ช่วงนอน (${habits.sleepHour}:00–${habits.wakeHour}:00)`);
     } else {
         readMs = between(PACING.readAwayMs);
-        reasons.push("วางมือถืออยู่");
+        reasons.push(isWarm ? "ยังคุยกันอยู่ แต่วางมือถือแป๊บ" : "วางมือถืออยู่");
     }
-
     let typingCps = habits.typingCps;
     let thinkMs = between(PACING.thinkMs);
 
@@ -202,10 +315,11 @@ export async function planReply({ texts = [], lastAgentAt = 0, lastReadAt = 0, n
         typingCps *= 1.25;
         reasons.push(`อารมณ์ดี ${happy} → พิมพ์ไว`);
     }
-    if (tired >= 6 || isJustWoke) {
+    const isUpLate = !isAsleep && pastBed > 0;
+    if (tired >= 6 || isJustWoke || isUpLate) {
         typingCps *= 0.75;
         readMs *= 1.3;
-        reasons.push(isJustWoke ? "เพิ่งตื่น" : `เหนื่อย ${tired}`);
+        reasons.push(isJustWoke ? "เพิ่งตื่น" : isUpLate ? "เลยเวลานอนแล้ว ง่วง" : `เหนื่อย ${tired}`);
     }
 
     // A busy, away or sick day (picked by the morning look-up) slows her down all day
@@ -227,21 +341,31 @@ export async function planReply({ texts = [], lastAgentAt = 0, lastReadAt = 0, n
     readMs *= 1.3 - (clamp(closeness, 0, 100) / 100) * 0.6;
     readMs += (chars / PACING.readCps) * 1000;
     readMs = clamp(jitter(readMs), 500, PACING.maxReadMs);
+    // Asleep: she sees it when she picks up her phone in the morning (a different time each day)
+    if (isAsleep) readMs = Math.max(readMs, nextWake(Math.max(now, sleptAt), habits, salt) - now + between([ 30000, 5 * 60000 ]));
 
-    // Greeting and nudge plans (no texts) are her own choice to talk, so no activity applies
-    let busy = texts.length ? activityAt(now, { hour, isInChat, isAsleep, lonely, activities: await planned(persona) }) : null;
+    // Greeting and follow-up plans (no texts) are her own choice to talk, so no activity applies
+    let busy = texts.length ? activityAt(now, { hour, isWarm, isAsleep, isSerious, lonely, activities: await planned(persona) }) : null;
     // Forgetting ends the moment you're talking again or need her
-    if (busy?.name === FORGOT && (isInChat || SERIOUS.test(texts.join(" ")))) {
+    if (busy?.name === FORGOT && (isInChat || isSerious)) {
         doing.delete(currentId());
         busy = null;
     }
     // Not while you're talking back and forth, and never when you sound like you need her.
     // One roll per batch: the closed-chat scheduler asks every minute, and rolling each time
     // would make a message that waits an hour almost sure to be "forgotten"
-    if (!busy && texts.length && !isInChat && !isAsleep && !SERIOUS.test(texts.join(" ")) && firstRoll(texts) && Math.random() < PACING.forgetChance) {
-        busy = { name: FORGOT, until: now + between(PACING.forgetMinutes) * 60000, phoneAway: false };
+    if (!busy && texts.length && !isWarm && !isAsleep && !isSerious && firstRoll(texts) && Math.random() < PACING.forgetChance) {
+        busy = { name: FORGOT, until: now + between(PACING.forgetMinutes) * 60000, phoneAway: false, announceTo: "", announced: false };
         doing.set(currentId(), busy);
     }
+    // She has to go but hasn't told you yet: this message is answered first, and she says she's going
+    const isLeaving = busy && busy.announceTo === currentKey() && !busy.announced;
+    if (isLeaving) {
+        reasons.push(`ตอบก่อน แล้วบอกว่าจะไป${busy.name}`);
+        busy = null;
+    }
+    // Told you already: she's away, but there's nothing to explain when she's back
+    const wasTold = busy && busy.announceTo === currentKey();
     let laterMs = 0;
     if (busy?.phoneAway) {
         readMs = Math.max(readMs, busy.until - now + between([ 1000, 6000 ]));
@@ -254,13 +378,14 @@ export async function planReply({ texts = [], lastAgentAt = 0, lastReadAt = 0, n
     return {
         readMs: Math.round(readMs),
         laterMs: Math.round(laterMs),
-        activity: busy?.name ?? "",
+        activity: wasTold ? "" : busy?.name ?? "",
         // Phone down (shower, market): the page shows her as offline until she's back
         phoneAway: Boolean(busy?.phoneAway),
         thinkMs: Math.round(clamp(jitter(thinkMs), 300, 8000)),
         typingCps: Math.round(clamp(jitter(typingCps), 2.5, 14) * 10) / 10,
         pauseMs: PACING.pauseBetweenMs,
         isInChat,
+        isWarm,
         isAsleep,
         reasons,
     };
@@ -269,6 +394,7 @@ export async function planReply({ texts = [], lastAgentAt = 0, lastReadAt = 0, n
 /** Debug: ends whatever she's doing so the next message is handled normally */
 export const clearActivity = () => {
     doing.delete(currentId());
+    lastBusy.delete(currentId());
 };
 
 export { PACING, ACTIVITIES };

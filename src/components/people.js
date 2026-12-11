@@ -28,6 +28,7 @@ const authScreen = ({ hasUsers, mode = hasUsers ? "login" : "register" }) => {
                     <button type="button" class="w-full text-center text-xs text-sky-300 hover:text-sky-200" data-mode="${isRegister ? "login" : "register"}" onclick="showAuth(this.dataset.mode)">
                         ${isRegister ? "มีบัญชีแล้ว · เข้าสู่ระบบ" : "ยังไม่มีบัญชี · สมัคร"}
                     </button>` : ""}
+                <p class="border-t border-white/5 pt-3 text-center text-[11px] leading-relaxed text-slate-500">ตัวละครในแอปนี้คือ AI ที่สวมบทเป็นคน ในแชทเธอจะคุยและเชื่อว่าตัวเองเป็นคนจริง</p>
             </form>
         </div>
     `;

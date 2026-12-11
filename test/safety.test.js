@@ -190,7 +190,7 @@ test("config: saved values win over defaults, and are kept in range", async () =
     assert.equal(saved.awayPingHours, 0);
     assert.equal(saved.pushPreview, false);
     assert.equal("unknown" in saved, false);
-    assert.equal((await config.getConfig()).memoryBudget, 3500);
+    assert.equal((await config.getConfig()).memoryBudget, 5000);
 });
 
 /* ------------------------------------ memory without duplicates */

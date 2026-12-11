@@ -1,7 +1,8 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { updateText } from "./fsutil.js";
-import { FILES, safeRead, today, appendToSection, lastSections, splitSections, joinSections, sectionTitle, remember, historyDir } from "./store.js";
+import { FILES, safeRead, today, appendToSection, splitSections, joinSections, sectionTitle, remember, historyDir } from "./store.js";
+import { similarity } from "./textmatch.js";
 
 /* ------------------------------------ threads (เรื่องค้าง) */
 
@@ -14,20 +15,38 @@ const THREADS_HEAD = [
 ].join("\n");
 
 const THREAD_LINE = /^- \[ \] (\d{4}-\d{2}-\d{2}) \| ถามได้: (\d{4}-\d{2}-\d{2}) \| (.+)$/;
+// Something she's worried about (you said something that sounded like you might hurt yourself):
+// asked about first, and she checks on you while it's open
+export const WORRY = "[ห่วง]";
+const WORRY_DAYS = 7;
+// "ถึงห้องยัง" after a night out is old news the day after; anything else after a week past its day
+const STALE_DAYS = 7;
+// Close enough to be the same follow-up in other words
+const SAME_THREAD = 0.35;
 
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s ?? ""));
+const daysBetween = (from, to) => Math.round((new Date(`${to}T00:00:00`) - new Date(`${from}T00:00:00`)) / 86400000);
+
+/** Still worth asking about on `now`, or long past */
+const isLive = ({ noted, askOn, about }, now) => {
+    if (about.startsWith(WORRY)) return daysBetween(noted, now) <= WORRY_DAYS;
+    // A same-day check ("did you get home?") is stale once the next day is over
+    if (askOn === noted) return daysBetween(askOn, now) <= 1;
+    return daysBetween(askOn, now) <= STALE_DAYS;
+};
 
 /**
- * Open follow-ups. `isDue` means it's time to ask about it.
- * @returns {Promise<{ noted: string, askOn: string, about: string, isDue: boolean }[]>}
+ * Open follow-ups still worth asking about. `isDue` means it's time to ask; `isWorry` that she's worried.
+ * Old ones stay in the file but aren't brought up any more: asking about last week's night out reads like nagging.
+ * @returns {Promise<{ noted: string, askOn: string, about: string, isDue: boolean, isWorry: boolean }[]>}
  */
-export async function loadThreads() {
-    const now = today();
+export async function loadThreads(now = today()) {
     return (await safeRead(FILES.threads))
         .split("\n")
         .map((l) => l.match(THREAD_LINE))
         .filter(Boolean)
-        .map(([ , noted, askOn, about ]) => ({ noted, askOn, about: about.trim(), isDue: askOn <= now }));
+        .map(([ , noted, askOn, about ]) => ({ noted, askOn, about: about.trim(), isDue: askOn <= now, isWorry: about.trim().startsWith(WORRY) }))
+        .filter((t) => isLive(t, now));
 }
 
 /**
@@ -38,13 +57,18 @@ export async function addThread(about, askOn) {
     const text = String(about ?? "").replace(/[\r\n]+/g, " ").trim();
     if (!text) return "ไม่มีเรื่องให้จด";
     const date = isDate(askOn) ? askOn : today();
-    let isDuplicate = false;
+    const now = today();
+    let same = "";
     await updateText(FILES.threads, (current) => {
-        isDuplicate = current.split("\n").some((l) => l.match(THREAD_LINE)?.[3]?.trim() === text);
-        if (isDuplicate) return null;
-        return `${(current || THREADS_HEAD).trimEnd()}\n- [ ] ${today()} | ถามได้: ${date} | ${text}\n`;
+        const open = current.split("\n").map((l) => l.match(THREAD_LINE)).filter(Boolean)
+            .map(([ , noted, on, a ]) => ({ noted, askOn: on, about: a.trim() }))
+            .filter((t) => isLive(t, now));
+        // The same thing noted again in other words (one night out became ten threads before)
+        same = open.find((t) => t.about === text || (t.about.startsWith(WORRY) === text.startsWith(WORRY) && similarity(t.about, text) >= SAME_THREAD))?.about ?? "";
+        if (same) return null;
+        return `${(current || THREADS_HEAD).trimEnd()}\n- [ ] ${now} | ถามได้: ${date} | ${text}\n`;
     });
-    return isDuplicate ? `มีเรื่องค้างนี้อยู่แล้ว: ${text}` : `จดเรื่องค้าง: ${text} (ถามได้ ${date})`;
+    return same ? `มีเรื่องค้างนี้อยู่แล้ว: ${same}` : `จดเรื่องค้าง: ${text} (ถามได้ ${date})`;
 }
 
 /**
@@ -83,21 +107,62 @@ const DIARY_HEAD = [
     "",
 ].join("\n");
 
-export async function writeDiary(entry) {
+// Her diary is her own life. Lines about what the user said or did are the chat's business (memory, threads),
+// and once they filled her diary, every prompt was a replay of the chat instead of her day.
+const ABOUT_USER = /ผู้ใช้|พี่(?:บอก|ถาม|ตอบ|พิม|ส่ง|เล่า|เงียบ|โผล่|ทัก|แซว|กด|เปิดแชท|หาย|เมา|ขอ|ย้ำ)|คุยกับพี่|แชทกับพี่/;
+const MAX_DIARY_PER_DAY = 3;
+const DIARY_ENTRY_CHARS = 220;
+const DIARY_BUDGET = 1500;
+const SAME_ENTRY = 0.5;
+
+const diaryLines = (section) => section.split("\n").slice(1).filter((l) => l.startsWith("- "));
+
+/** Why this diary entry shouldn't be written, or "" */
+export async function diaryProblem(entry) {
     const text = String(entry ?? "").replace(/[\r\n]+/g, " ").trim();
     if (!text) return "ไม่มีอะไรให้จด";
+    if (ABOUT_USER.test(text)) return "ไม่ได้จดไดอารี่: ไดอารี่ไว้จดชีวิตของคุณเอง เรื่องที่คุยกับผู้ใช้จดด้วย remember หรือ add_thread";
+    const todays = splitSections(await safeRead(FILES.diary)).sections.find((s) => sectionTitle(s) === today());
+    const lines = todays ? diaryLines(todays).map((l) => l.slice(2)) : [];
+    if (lines.length >= MAX_DIARY_PER_DAY) return "ไม่ได้จดไดอารี่: วันนี้จดไปพอแล้ว";
+    if (lines.some((l) => similarity(l, text) >= SAME_ENTRY)) return "ไม่ได้จดไดอารี่: มีเรื่องนี้แล้ว";
+    return "";
+}
+
+export async function writeDiary(entry) {
+    const problem = await diaryProblem(entry);
+    if (problem) return problem;
+    const text = String(entry ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, DIARY_ENTRY_CHARS);
     await appendToSection(FILES.diary, today(), `- ${text}`, { fallbackHead: DIARY_HEAD });
     return `จดไดอารี่: ${text}`;
 }
 
 /**
- * Last few days of the diary plus whether today already has an entry.
+ * The last few days of her own life (newest kept when it's long), plus whether today has an entry yet.
+ * Older lines about the chat itself are left out.
  * @returns {Promise<{ recent: string, hasToday: boolean }>}
  */
-export async function loadDiary(days = 5) {
+export async function loadDiary(days = 3) {
     const text = await safeRead(FILES.diary);
-    const hasToday = splitSections(text).sections.some((s) => sectionTitle(s) === today());
-    return { recent: lastSections(text, days), hasToday };
+    const sections = splitSections(text).sections.filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(sectionTitle(s)));
+    const hasToday = sections.some((s) => sectionTitle(s) === today());
+    // The last few calendar days; after a quiet week, at least her latest day
+    const since = new Date(Date.now() - (days - 1) * 86400000).toLocaleDateString("sv-SE");
+    const recent = sections.filter((s) => sectionTitle(s) >= since);
+    const picked = [];
+    let used = 0;
+    for (const s of (recent.length ? recent : sections.slice(-1)).reverse()) {
+        const lines = diaryLines(s).filter((l) => !ABOUT_USER.test(l)).reverse();
+        const kept = [];
+        for (const l of lines) {
+            if (used + l.length > DIARY_BUDGET) break;
+            kept.unshift(l);
+            used += l.length + 1;
+        }
+        if (kept.length) picked.unshift(`## ${sectionTitle(s)}\n${kept.join("\n")}`);
+        if (used >= DIARY_BUDGET) break;
+    }
+    return { recent: picked.join("\n\n"), hasToday };
 }
 
 export const readThreadsFile = () => safeRead(FILES.threads);
@@ -143,7 +208,8 @@ export async function notePerson({ name, relation = "", trait = "", update = "" 
         keep("- เป็น: ", rel);
         const notes = lines.filter((l) => /^- \[\d{4}-\d{2}-\d{2}\]/.test(l));
         const facts = lines.filter((l) => !/^- \[\d{4}-\d{2}-\d{2}\]/.test(l));
-        if (news) notes.push(`- [${today()}] ${news}`);
+        // The date goes in front once; a note that already starts with one would show it twice
+        if (news) notes.push(`- [${today()}] ${news.replace(/^\[?\d{4}-\d{2}-\d{2}\]?\s*/, "")}`);
         doc.sections[index] = [ heading, ...facts, ...notes.slice(-MAX_NOTES_PER_PERSON) ].join("\n");
         return joinSections(doc);
     });
@@ -214,10 +280,43 @@ export async function noteDate({ what, date } = {}) {
     if (when.length === 10 && (Number(when.slice(0, 4)) < new Date().getFullYear() || /วันเกิด|เกิด|ครบรอบ/.test(about))) when = when.slice(5);
     if (!about || !when) return "ต้องมีเรื่องและวันที่ (เดือน-วัน หรือ ปี-เดือน-วัน)";
     await updateText(FILES.dates, (text) => {
-        const lines = String(text || DATES_HEAD).split("\n").filter((l) => !(DATE_LINE.test(l) && l.split("|")[1]?.trim() === about));
+        // The same thing with a new date, or the same day told again in other words, keeps one line
+        const isSame = (l) => {
+            const m = l.trim().match(DATE_LINE);
+            if (!m) return false;
+            const [ , year = "", mm, dd, what ] = m;
+            return what.trim() === about || (`${year}${mm}-${dd}` === when && similarity(what, about) >= SAME_DAY);
+        };
+        const lines = String(text || DATES_HEAD).split("\n").filter((l) => !isSame(l));
         return `${lines.join("\n").trimEnd()}\n- ${when} | ${about}\n`;
     });
     return `จำวันสำคัญ: ${when} ${about}`;
+}
+
+const SAME_DAY = 0.5;
+
+/* ------------------------------------ where the two of you stand (relation.md) */
+
+const STATUS_LINE = /^- สถานะตอนนี้\s*[:：].*$/m;
+
+/**
+ * Where she and this user stand now, as one line in relation.md ("- สถานะตอนนี้: ..."). It replaces the
+ * old one, so a breakup and a getting-back-together can't both be "true" in her mind at once.
+ */
+export async function setRelationStatus(status) {
+    const clean = oneLine(status, 200).replace(/^-\s*/, "");
+    if (!clean) return "ต้องบอกสถานะ";
+    const line = `- สถานะตอนนี้: ${clean} (${today()})`;
+    let isSame = false;
+    await updateText(FILES.relation, (text) => {
+        const current = String(text ?? "").match(STATUS_LINE)?.[0]?.replace(/^- สถานะตอนนี้\s*[:：]\s*/, "").replace(/\s*\(\d{4}-\d{2}-\d{2}\)$/, "") ?? "";
+        // Said again in other words: nothing changed, the file stays as it is
+        isSame = Boolean(current) && similarity(current, clean) >= 0.8;
+        if (isSame) return null;
+        if (STATUS_LINE.test(text)) return text.replace(STATUS_LINE, line);
+        return `${(String(text ?? "").trim() || "## ความสัมพันธ์กับผู้ใช้คนนี้")}\n${line}\n`;
+    });
+    return isSame ? `สถานะเดิม: ${clean}` : `สถานะความสัมพันธ์: ${clean}`;
 }
 
 const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());

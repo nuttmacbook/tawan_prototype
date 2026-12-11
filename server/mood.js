@@ -4,10 +4,15 @@ import { withFileLock, writeAtomic } from "./fsutil.js";
 /* ------------------------------------ config */
 
 const DECAY_PER_HOUR = 1;          // mood points that drift back to normal each hour
+// Hurt, jealousy and worry stay with a person for days; a sulk passes in hours
+const SLOW_MOODS = /เจ็บ|เสียใจ|น้อยใจ|หึง|ห่วง|เศร้า|ผิดหวัง|กังวล|คิดถึง/;
+const SLOW_DECAY_PER_HOUR = 0.15;
 const LONELY_AFTER_HOURS = 6;      // away longer than this starts to make the persona lonely
 const LONELY_PER_HOURS = 12;       // +1 loneliness per this many hours away
 const LONELY_CAP = 8;
 const CLOSENESS_PER_MESSAGE = 0.3;
+// Chatting a lot makes you friends; closer than this takes something real happening (update_mood "ความสนิท")
+const CLOSENESS_FROM_MESSAGES = 70;
 const MAX_MESSAGES_COUNTED = 3;    // a burst of ten one-word messages shouldn't buy ten times the closeness
 const MAX_MOOD_STEP = 3;           // one message can't swing a mood more than this
 const MAX_CLOSENESS_STEP = 5;
@@ -25,7 +30,7 @@ const STAGES = [
     { min: 0,  label: "เพิ่งรู้จักกัน", how: "สุภาพ เป็นมิตร ยังเกรงใจ ถามเพื่อทำความรู้จัก แซวเบามาก" },
     { min: 20, label: "เพื่อน",        how: "เป็นกันเอง แซวได้ เริ่มเล่าเรื่องตัวเอง" },
     { min: 50, label: "เพื่อนสนิท",     how: "สบาย ๆ แซวแรงขึ้น มีมุกภายใน งอนได้ เปิดใจเรื่องส่วนตัว" },
-    { min: 80, label: "สนิทมาก",       how: "เหมือนคนในครอบครัว รู้ใจ พูดตรง ห่วงใยลึกซึ้ง" },
+    { min: 80, label: "สนิทมาก",       how: "รู้ใจ พูดตรง กล้าไม่เห็นด้วย งอนหรือน้อยใจได้จริง ไม่ต้องเอาใจหรือห่วงทุกเรื่อง" },
 ];
 
 /* ------------------------------------ helpers */
@@ -73,6 +78,10 @@ export const stageOf = (closeness) => [ ...STAGES ].reverse().find((s) => closen
 
 /* ------------------------------------ read / write */
 
+// state.md lines for the messages she sent first that are still unanswered
+const UNANSWERED = "ทักไปแล้วยังไม่ได้คำตอบ";
+const LAST_INIT = "ทักก่อนครั้งล่าสุด";
+
 /**
  * Reads state.md. Unknown or broken lines fall back to defaults instead of throwing.
  * @returns {Promise<{ moods: {name: string, value: number, base: number}[], closeness: number, messages: number, lastSeen: number | null, moodUpdated: number | null }>}
@@ -98,6 +107,9 @@ export async function loadState() {
         messages: Number(rel["จำนวนข้อความ"] ?? 0) || 0,
         lastSeen: parseTime(rel["คุยครั้งล่าสุด"]),
         moodUpdated: parseTime(rel["อัปเดตอารมณ์ล่าสุด"]),
+        // Messages she sent first (follow-ups, texts while you were away) that you haven't answered yet
+        unanswered: Math.max(0, Number(rel[UNANSWERED] ?? 0) || 0),
+        lastInitAt: parseTime(rel[LAST_INIT]),
     };
 }
 
@@ -119,6 +131,8 @@ export async function saveState(state) {
         `- จำนวนข้อความ: ${state.messages}`,
         `- คุยครั้งล่าสุด: ${fmtTime(state.lastSeen)}`,
         `- อัปเดตอารมณ์ล่าสุด: ${fmtTime(state.moodUpdated)}`,
+        `- ${UNANSWERED}: ${Number(state.unanswered ?? 0) || 0}`,
+        `- ${LAST_INIT}: ${fmtTime(state.lastInitAt ?? null)}`,
         "",
     ].join("\n");
     await writeAtomic(FILES.state, text);
@@ -140,7 +154,8 @@ function decay(state, now) {
     const hours = state.moodUpdated == null ? 0 : Math.max(0, (now - state.moodUpdated) / 3600000);
     if (hours > 0) {
         for (const m of state.moods) {
-            const step = Math.min(Math.abs(m.value - m.base), hours * DECAY_PER_HOUR);
+            const rate = SLOW_MOODS.test(m.name) ? SLOW_DECAY_PER_HOUR : DECAY_PER_HOUR;
+            const step = Math.min(Math.abs(m.value - m.base), hours * rate);
             m.value += m.value > m.base ? -step : step;
         }
         // Loneliness follows how long the user has been gone, not how long since the last mood change
@@ -185,8 +200,21 @@ export function markUserMessage(now = Date.now(), count = 1) {
         const n = Math.max(1, Number(count) || 1);
         state.lastSeen = now;
         state.messages += n;
-        state.closeness = clamp(state.closeness + CLOSENESS_PER_MESSAGE * Math.min(n, MAX_MESSAGES_COUNTED), 0, 100);
+        if (state.closeness < CLOSENESS_FROM_MESSAGES) {
+            state.closeness = Math.min(CLOSENESS_FROM_MESSAGES, state.closeness + CLOSENESS_PER_MESSAGE * Math.min(n, MAX_MESSAGES_COUNTED));
+        }
+        // You answered: whatever she sent first is answered too
+        state.unanswered = 0;
         return gap;
+    });
+}
+
+/** She texted first (a follow-up, or a message while you were away); counted until you answer */
+export function noteInitiation(now = Date.now()) {
+    return changeState((state) => {
+        state.unanswered = (Number(state.unanswered) || 0) + 1;
+        state.lastInitAt = now;
+        return state.unanswered;
     });
 }
 
@@ -220,6 +248,11 @@ function applyMood(state, changes) {
 
         let mood = state.moods.find((m) => m.name === name);
         const cleanName = String(name).replace(/[\r\n:()]/g, " ").trim().slice(0, 20);
+        if (!mood && cleanName && state.moods.length >= MAX_MOODS) {
+            // Full: a feeling she named once and has long got over makes room (her basic moods stay)
+            const spent = state.moods.findIndex((m) => !DEFAULT_MOODS.some((d) => d.name === m.name) && Math.abs(m.value - m.base) < 0.5);
+            if (spent >= 0) state.moods.splice(spent, 1);
+        }
         if (!mood && (!cleanName || state.moods.length >= MAX_MOODS)) continue;
         if (!mood) {
             // The model may name a feeling we don't track yet; add it with a neutral baseline
