@@ -14,6 +14,7 @@ await profiles.initProfiles();
 const pacing = await import("../server/pacing.js");
 const mood = await import("../server/mood.js");
 const { replyNoteFor, planFollowUp } = await import("../server/brain.js");
+const humanize = await import("../server/humanize.js");
 
 const H = 3600000;
 const at = (s) => new Date(s).getTime();
@@ -143,4 +144,46 @@ test("texting first: counted until you answer", async () => {
     assert.equal((await mood.loadState()).unanswered, 2);
     await mood.markUserMessage();
     assert.equal((await mood.loadState()).unanswered, 0);
+});
+
+/* ------------------------------------ how she types */
+
+test("tameLaughs: one laugh a turn, and none tacked on when she's been laughing all along", () => {
+    assert.deepEqual(humanize.tameLaughs([ "จริงดิ 555", "5555", "โอเค 555" ]), [ "จริงดิ 555", "โอเค" ]);
+    const lately = [ "a 555", "b 555", "c", "d 555", "e 5555" ];
+    assert.deepEqual(humanize.tameLaughs([ "จริงดิ 555", "ราคา 1555 บาท" ], { recent: lately }), [ "จริงดิ", "ราคา 1555 บาท" ]);
+    // A laugh on its own, at something funny, stays
+    assert.deepEqual(humanize.tameLaughs([ "55555555" ], { recent: lately }), [ "55555555" ]);
+    // You hardly laugh: she laughs less too
+    assert.deepEqual(humanize.tameLaughs([ "ได้ดิ 555" ], { recent: [ "x 555", "y", "z", "w" ], userLaughs: false }), [ "ได้ดิ 555" ]);
+    assert.deepEqual(humanize.tameLaughs([ "ได้ดิ 555" ], { recent: [ "x 555", "y 555", "z", "w" ], userLaughs: false }), [ "ได้ดิ" ]);
+});
+
+test("oneQuestion and fitLength: one question a reply, and about as long as the moment asks", () => {
+    assert.deepEqual(humanize.oneQuestion([ "กินไรยัง", "ไปไหนมา", "โอเค" ]), [ "กินไรยัง", "โอเค" ]);
+    assert.deepEqual(humanize.fitLength([ "หนึ่งสองสามสี่ห้า", "อีกอันนึงยาวหน่อยนะ", "สาม" ], 25), [ "หนึ่งสองสามสี่ห้า" ]);
+    assert.deepEqual(humanize.fitLength([ "ข้อความแรกที่ยาวมากกกกกกกกกกกกกกกกกกกกกกก" ], 10).length, 1, "the first bubble always stays");
+});
+
+test("repetitionNote: habits counted over the day, her lines never quoted back", () => {
+    const today = [ "ไม่ไปไหนหรอก", "รออยู่นะ", "555 ได้ดิ", "5555", "โห ดีจัง 555", "โหหห", "โห", "ดื่มน้ำด้วยนะ", "กินข้าวยัง", "555" ];
+    const note = humanize.repetitionNote(today);
+    assert.match(note, /ไม่ไปไหน.*\(2 ครั้ง\)/);
+    assert.match(note, /หัวเราะ.*\(4 ครั้ง\)/);
+    assert.match(note, /"โห" \(3 ครั้ง\)/);
+    assert.doesNotMatch(note, /ดีจัง|รออยู่นะ/);
+});
+
+test("typos: a neighbouring key on the Thai keyboard, never in chat-speak on purpose", () => {
+    const [ typo, meant ] = humanize.makeTypo("ไปตลาดมา", () => 0);
+    assert.equal(meant, "ไปตลาดมา");
+    assert.notEqual(typo, meant);
+    assert.equal(Array.from(typo).length, Array.from(meant).length);
+    assert.equal(humanize.makeTypo("บ้าาาา", () => 0), null);
+    assert.equal(humanize.makeTypo("555", () => 0), null);
+});
+
+test("SERIOUS: grief, breakups and crisis words count; a joke about dying doesn't", () => {
+    for (const t of [ "แม่เสียชีวิตเมื่อคืน", "เลิกกันแล้ว", "ไม่มีแรงจะใช้ชีวิต", "อยากตาย", "ไม่อยากมีชีวิตอยู่แล้ว" ]) assert.ok(humanize.SERIOUS.test(t), t);
+    for (const t of [ "ขำจะตาย", "กินข้าวยัง", "ตายแล้ว ลืมของ" ]) assert.ok(!humanize.SERIOUS.test(t), t);
 });

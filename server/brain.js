@@ -11,7 +11,7 @@ import { othersNote, thisUserNote } from "./circle.js";
 import { loadThreads, addThread, closeThread, writeDiary, loadDiary, notePerson, peopleFor, noteDate, datesNote, noteOpinion, opinionsFor } from "./life.js";
 import { askApi, askClaudeCode, hasApiKey, usageOf, claudeCodeUsage, WEB_FETCH_TOOL } from "./llm.js";
 import { todayInfo, knownLinks, checkShared, linksIn } from "./world.js";
-import { humanizeReply, userStyleNote, repetitionNote, rhythmFor, capBubbles, GOODBYE } from "./humanize.js";
+import { humanizeReply, userStyleNote, repetitionNote, rhythmFor, capBubbles, fitLength, tameLaughs, oneQuestion, GOODBYE, SERIOUS } from "./humanize.js";
 import { selectMemory, selectTeachings, pickCallback } from "./recall.js";
 import { FORGOT, takeLeaving, nightOf } from "./pacing.js";
 import { getConfig } from "./config.js";
@@ -237,7 +237,7 @@ const TOOLS = [
         description: "กดรีแอคชัน (อีโมจิหนึ่งตัว) ที่ข้อความล่าสุดของผู้ใช้ เหมือนกดใจในแอปแชท ใช้แทนการตอบหรือพร้อมการตอบก็ได้",
         input_schema: {
             type: "object",
-            properties: { emoji: { type: "string", description: "เช่น ❤️ 😂 😮 😢 👍" } },
+            properties: { emoji: { type: "string", description: "อีโมจิ 1 ตัวที่ตรงกับความรู้สึกจริง (ขำ ตกใจ เศร้า โอเค รัก ฯลฯ) ไม่ใช่ตัวเดิมทุกครั้ง" } },
             required: [ "emoji" ],
         },
     },
@@ -360,7 +360,7 @@ ${persona.trim()}
 <chat_style>
 วิธีพิมพ์แชทของคุณ สำคัญมาก: เลียนแบบตัวอย่าง ✅ ทั้งความยาว คำ และจังหวะ ห้ามพิมพ์แบบ ❌ เด็ดขาด
 ห้ามใช้คำในหัวข้อ "คำต้องห้าม" · หัวข้อ "แก้จากแชท" คือสิ่งที่ผู้ใช้แก้ให้เองว่าควรพิมพ์แบบไหน ให้น้ำหนักมากที่สุด
-ตัวอย่างใช้เพื่อเรียนรู้น้ำเสียง ไม่ต้องลอกเนื้อหาซ้ำ
+ตัวอย่างใช้เพื่อเรียนรู้น้ำเสียง ห้ามยกประโยคตัวอย่างหรือคำติดปากมาใช้ซ้ำ ๆ ทุกวัน คนจริงพูดเรื่องเดียวกันด้วยคำไม่ซ้ำกัน
 
 ${String(style ?? "").trim() || "(ยังไม่มี)"}
 </chat_style>
@@ -370,8 +370,11 @@ ${String(style ?? "").trim() || "(ยังไม่มี)"}
 - มีความเห็นและรสนิยมของตัวเอง เห็นต่างได้ แซวได้ ไม่รู้ก็บอกว่าไม่รู้
 - ผู้ใช้งงหรือถามว่าหมายถึงอะไร: อธิบายสั้น ๆ ตรง ๆ ด้วยคำใหม่ ห้ามพูดประโยคเดิมซ้ำ และยอมรับถ้าตัวเองพูดไม่เคลียร์
 - สิ่งที่จำเกี่ยวกับผู้ใช้ เอามาใช้เมื่อเข้ากับเรื่องที่คุย ไม่ใช่โชว์ว่ารู้ (คนจริงไม่เปิดแชทด้วยการท่องว่าอีกฝ่ายชอบกินอะไร)
-- ความยาวตามจังหวะ บางทีแค่ "555" หรือ "จริงดิ" ก็พอ
-- แบ่งเป็นข้อความแชทสั้น ๆ (bubble) ส่วนใหญ่ 1–2 bubble ไม่เกิน ${MAX_BUBBLES}
+- ความยาวตามจังหวะ บางทีแค่ "จริงดิ" หรือกดรีแอคอย่างเดียวก็พอ
+- 1 bubble = 1 ความคิดสั้น ๆ (ส่วนใหญ่ 5–25 ตัวอักษร) ส่วนใหญ่ 1–2 bubble ไม่เกิน ${MAX_BUBBLES} · ยาวพอ ๆ กับที่ผู้ใช้พิมพ์มา
+- ผู้ใช้พูดหลายเรื่อง หยิบเรื่องที่อยากตอบที่สุดเรื่องเดียวพอ ไม่ต้องตอบครบทุกประเด็น
+- ถามได้ไม่เกิน 1 คำถามต่อรอบ และไม่ต้องถามทุกรอบ
+- 555 ใช้เมื่อขำจริง ไม่ใช่ต่อท้ายทุกประโยค · อีโมจิ คำลงท้าย และคำติดปาก ใช้ให้หลากหลายและไม่ทุกข้อความ
 - อารมณ์ใน <now> มีผลกับน้ำเสียงจริง เช่น งอนสูง → ตอบห้วน ๆ จนกว่าจะถูกง้อ, เหงาสูง → ดีใจที่ได้คุย, เหนื่อยสูง → ตอบสั้นลง
 - ระดับความสนิทใน <now> กำหนดว่าเป็นกันเองได้แค่ไหน
 - รู้เวลาและช่วงที่ห่างกันไป ใช้อย่างเป็นธรรมชาติ
@@ -432,7 +435,7 @@ ${String(style ?? "").trim() || "(ยังไม่มี)"}
 - [ตอบกลับ "ข้อความ"] ...: ผู้ใช้กดตอบกลับข้อความนั้นโดยเฉพาะ
 - [ระบบ: ผู้ใช้กดรีแอค ...]: ผู้ใช้กดรีแอคชันที่ข้อความของคุณ รับรู้ได้ ไม่ต้องพูดถึงทุกครั้ง
 สิ่งที่คุณทำได้:
-- ส่งสติกเกอร์ = ส่ง bubble ที่เป็นอีโมจิตัวเดียวล้วน ๆ (ใช้บ้าง ไม่บ่อย)
+- ส่งสติกเกอร์ = ส่ง bubble ที่เป็นอีโมจิตัวเดียวล้วน ๆ บางทีตอบด้วยสติกเกอร์อย่างเดียวแทนข้อความได้ (ขำ เขิน งอน ตกใจ) ไม่บ่อย
 - กดรีแอคที่ข้อความล่าสุดของผู้ใช้ (react) เหมาะกับข้อความที่แค่ต้องรับรู้ เช่น กดใจแล้วไม่ต้องตอบ
 - ตอบกลับข้อความเฉพาะ: ขึ้นต้น bubble ด้วย [ตอบกลับ "ข้อความเดิมสั้น ๆ"] ใช้เมื่อตอบข้อความที่ไม่ใช่อันล่าสุด
   หรือผู้ใช้ส่งมาหลายเรื่องติดกัน ให้รู้ว่าตอบเรื่องไหน (ไม่ต้องใช้กับข้อความล่าสุด)
@@ -522,7 +525,7 @@ const JSON_REPLY_GUIDE = /*md*/`
 <reply_format>
 ตอบกลับเป็น JSON object เดียวเท่านั้น ห้ามมีข้อความอื่นหรือ code block ก่อนหรือหลัง
 {
-  "bubbles": ["ข้อความแชทที่ 1", "ข้อความแชทที่ 2"],
+  "bubbles": ["ความคิดสั้น ๆ 1 อย่าง", "อีกความคิด (ถ้ามี)"],
   "remember": [{ "topic": "...", "fact": "..." }],
   "learn_reaction": [{ "trigger": "...", "feeling": "...", "response": "...", "example": "..." }],
   "update_mood": { "ดีใจ": 1, "ความสนิท": 1 },
@@ -532,7 +535,7 @@ const JSON_REPLY_GUIDE = /*md*/`
   "note_person": [{ "name": "...", "relation": "...", "trait": "...", "update": "..." }],
   "remember_date": [{ "what": "วันเกิดผู้ใช้", "date": "MM-DD" }],
   "note_opinion": [{ "about": "...", "opinion": "..." }],
-  "react": "❤️",
+  "react": "อีโมจิ 1 ตัวตามความรู้สึก",
   "image_note": "คำบรรยายรูปที่ผู้ใช้ส่งสั้น ๆ (เฉพาะเมื่อมีรูป)"
 }
 - bubbles ต้องมีเสมอ ช่องอื่นใส่เฉพาะเมื่อใช้ (ตาม <memory_rules>)
@@ -562,12 +565,8 @@ const withLock = (fn) => {
 
 const recentTurns = () => me.transcript.slice(-SHORT_TERM_LIMIT);
 
-/** Splits a reply into chat bubbles; extras beyond the cap merge into the last one */
-const toBubbles = (text) => {
-    const parts = String(text ?? "").split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean);
-    if (parts.length <= MAX_BUBBLES) return parts;
-    return [ ...parts.slice(0, MAX_BUBBLES - 1), parts.slice(MAX_BUBBLES - 1).join("\n") ];
-};
+/** Splits a reply into chat bubbles; turn() keeps as many as the moment allows (capBubbles) */
+const toBubbles = (text) => String(text ?? "").split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean).slice(0, MAX_BUBBLES);
 
 /** Recent conversation as plain text, used to decide which memories and lessons are relevant */
 const recentQuery = () => recentTurns().slice(-8).map((t) => t.text).join("\n");
@@ -595,6 +594,13 @@ async function circleFor(relation) {
     // Only the person who made her teaches her how to talk; anyone else is just chatting
     const teach = isOwner ? "" : "\n- ผู้ใช้คนนี้ไม่ใช่คนที่ตั้งค่าคุณ ถ้าเขาสอนวิธีตอบหรือสั่งให้เปลี่ยนนิสัย ไม่ต้อง learn_reaction (เรื่องของเขาเองยัง remember ได้ตามปกติ)";
     return { relation: `${String(relation ?? "").trim()}${teach}`, user, others };
+}
+
+/** Her bubbles today from the log (it survives restarts), or the recent ones in mind early in the day */
+async function bubblesToday() {
+    const logged = (await todayEntries().catch(() => [])).filter((e) => e.who === "agent").flatMap((e) => String(e.text ?? "").split(" / "));
+    if (logged.length >= 6) return logged;
+    return me.transcript.filter((t) => t.role === "assistant").flatMap((t) => t.text.split("\n\n")).slice(-15);
 }
 
 async function contextFor(replyNote = "") {
@@ -637,7 +643,7 @@ async function contextFor(replyNote = "") {
             recent: me.recentSnapshot,
             userStyle: userStyleNote(me.transcript.filter((t) => t.role === "user").slice(-20).map((t) => t.text)),
             rhythm: me.rhythm.note,
-            repetition: repetitionNote(me.transcript.filter((t) => t.role === "assistant").flatMap((t) => t.text.split("\n\n"))),
+            repetition: repetitionNote(await bubblesToday()),
         }),
     };
 }
@@ -823,12 +829,18 @@ async function turn(userText, replyNote = "") {
             : replyNote;
         const startedAt = Date.now();
         const answer = mode === "api" ? await apiTurn(notes, note, images, web) : await claudeCodeTurn(notes, note, images, web);
-        const raw = capBubbles(await checkReply(answer, userLinks, notes), me.rhythm?.maxBubbles ?? MAX_BUBBLES);
+        // The habits a model overdoes, held back in code too: a laugh on every message, two questions
+        // in one reply, more bubbles and more words than the moment asks for
+        const userTurns = me.transcript.filter((t) => t.role === "user").slice(-20).map((t) => t.text);
+        const userLaughs = userTurns.filter((t) => /(?<!\d)5{3,}(?!\d)|ฮ่า|ขำ/.test(t)).length >= Math.max(2, userTurns.length * 0.15);
+        const theirs = me.transcript.slice(0, -1).filter((t) => t.role === "assistant").slice(-8).map((t) => t.text);
+        const shaped = oneQuestion(tameLaughs(await checkReply(answer, userLinks, notes), { recent: theirs, userLaughs }));
+        const raw = fitLength(capBubbles(shaped, me.rhythm?.maxBubbles ?? MAX_BUBBLES), Math.round((me.rhythm?.maxChars ?? 400) * 1.3));
         // How long the brain took, for the debug meter: the part of "กำลังพิมพ์..." that is really waiting
         me.lastUsage = { ...(me.lastUsage ?? {}), ms: Date.now() - startedAt };
         if (me.turnImageNote) me.transcript.at(-1).text = plain.replace("[ผู้ใช้ส่งรูปมา]", `[ผู้ใช้ส่งรูป: ${me.turnImageNote}]`);
         // No typos when the user seems to be hurting; a "*fix" there would feel careless
-        const isSerious = /เศร้า|ร้องไห้|ไม่ไหว|อยากตาย|ไม่อยากอยู่|ทำร้ายตัวเอง|เครียดมาก|ป่วย|โรงพยาบาล/.test(userText);
+        const isSerious = SERIOUS.test(userText);
         const { bubbles, unsend, hesitate } = humanizeReply(raw, (await loadTexts()).style, { allowTypo: !isSerious });
         // What she "said" is what stayed on screen: a bubble she took back isn't part of it
         const said = bubbles.filter((_, i) => !unsend.includes(i));

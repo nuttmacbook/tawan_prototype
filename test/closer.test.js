@@ -25,6 +25,9 @@ const a = (...bubbles) => ({ role: "assistant", text: bubbles.join("\n\n") });
 
 test("isQuestion: Thai particles, not 'ไม่เป็นไร'", () => {
     assert.deepEqual([ "กินไรยัง", "งานหนักขนาดนั้นเลยหรอ", "ไปไหนมา", "ไม่เป็นไร", "ไปนอนก่อนเหอะ" ].map(isQuestion), [ true, true, true, false, false ]);
+    // A particle or a name after the question word is still a question (missed before, so she asked them again)
+    assert.deepEqual([ "แกร็บมายังอ่ะ", "พี่ ตื่นยังอ่ะ", "นอนยาวเลยป่ะเนี่ย", "จะนั่งถึงตีห้าเลยหรอพี่", "เป็นไงบ้าง", "ไปกินข้าวกันมะ" ].map(isQuestion), [ true, true, true, true, true, true ]);
+    assert.deepEqual([ "ยังอ่ะ", "ยังไม่กินเลยอ่ะ", "ก็บอกแล้วไง", "มะลิ" ].map(isQuestion), [ false, false, false, false ]);
 });
 
 test("rhythm: a question she already asked is listed so she doesn't ask it again", () => {
@@ -32,14 +35,19 @@ test("rhythm: a question she already asked is listed so she doesn't ask it again
     assert.match(r.note, /วันธรรมดาแทบไม่ได้นอนเลยหรอ/);
 });
 
-test("rhythm: a one-word message gets at most two bubbles", () => {
+test("rhythm: a one-word message gets one bubble; a long one a few, with words to match", () => {
     const r = rhythmFor([ a("เล่าให้ฟังนะ"), u("โอเค") ]);
-    assert.equal(r.maxBubbles, 2);
+    assert.equal(r.maxBubbles, 1);
     assert.match(r.note, /สั้นมาก/);
-    assert.equal(rhythmFor([ u("วันนี้ไปทำงานมา เหนื่อยมากเลย หัวหน้าให้งานเพิ่มอีกสามอย่าง ไม่รู้จะทำทันไหม") ]).maxBubbles, 4);
+    const long = rhythmFor([ u("วันนี้ไปทำงานมา เหนื่อยมากเลย หัวหน้าให้งานเพิ่มอีกสามอย่าง ไม่รู้จะทำทันไหม") ]);
+    assert.equal(long.maxBubbles, 3);
+    assert.ok(long.maxChars > 100 && long.maxChars <= 160);
+    assert.equal(rhythmFor([ u("กินไรยัง") ]).maxBubbles, 2, "a short question gets a little more");
+    assert.equal(rhythmFor([ u("เล่าให้ฟังหน่อย วันนี้ไปไหนมา") ]).maxBubbles, 4, "asked for a story");
+    assert.equal(rhythmFor([ u("วันนี้เศร้ามากเลย ร้องไห้ทั้งวัน ไม่รู้จะทำยังไงดี เล่าให้ฟังได้มั้ย") ]).maxBubbles, 2, "hurting: fewer, calmer words");
 });
 
-test("rhythm: after two replies ending in a question, this one shouldn't", () => {
+test("rhythm: after a reply ending in a question, this one shouldn't", () => {
     const r = rhythmFor([ u("หวัดดี"), a("หวัดดี", "ทำไรอยู่"), u("ดูหนัง"), a("เรื่องไรอ่ะ"), u("หนังผี") ]);
     assert.match(r.note, /ไม่ต้องถาม/);
 });
@@ -51,21 +59,20 @@ test("rhythm: after goodnight, one short bubble and no second goodbye", () => {
 });
 
 test("rhythm: 'ไม่สบาย' isn't goodbye, and last night's goodnight doesn't cut the morning", () => {
-    assert.equal(rhythmFor([ u("วันนี้เป็นไงบ้าง"), a("วันนี้ไม่ค่อยสบายเลย"), u("หายไวๆนะ") ]).maxBubbles, 2);
-    assert.equal(rhythmFor([ u("ไปนอนละ"), a("ฝันดีน้า"), u("ตื่นแล้ว"), a("อรุณสวัสดิ์", "กินข้าวยัง"), u("ยังเลย") ]).maxBubbles, 2);
+    assert.doesNotMatch(rhythmFor([ u("วันนี้เป็นไงบ้าง"), a("วันนี้ไม่ค่อยสบายเลย"), u("หายไวๆนะ") ]).note, /บอกลากันไปแล้ว/);
+    assert.doesNotMatch(rhythmFor([ u("ไปนอนละ"), a("ฝันดีน้า"), u("ตื่นแล้ว"), a("อรุณสวัสดิ์", "กินข้าวยัง"), u("ยังเลย") ]).note, /บอกลากันไปแล้ว/);
     assert.deepEqual([ "ยัง", "ไม่ไปไหน", "ไม่มีใคร" ].map(isQuestion), [ false, false, false ]);
 });
 
 test("rhythm: a turn the app started (greeting) isn't treated as a short message", () => {
-    const r = rhythmFor([ u("[ระบบ: ผู้ใช้เพิ่งเปิดหน้าแชท]") ]);
-    assert.equal(r.maxBubbles, 3);
+    const r = rhythmFor([ u("[ระบบ: ไม่ได้คุยกันมาประมาณ 5 ชั่วโมง]") ]);
+    assert.equal(r.maxBubbles, 2);
     assert.equal(r.note, "");
 });
 
-test("capBubbles: extras join the last one, nothing is lost", () => {
-    assert.deepEqual(capBubbles([ "a", "b", "c", "d" ], 2), [ "a", "b c d" ]);
+test("capBubbles: extras are dropped, never glued into one run-on bubble", () => {
+    assert.deepEqual(capBubbles([ "a", "b", "c", "d" ], 2), [ "a", "b" ]);
     assert.deepEqual(capBubbles([ "a" ], 2), [ "a" ]);
-    assert.deepEqual(capBubbles([ "a", "b", "😂", "[ตอบกลับ \"x\"] c" ], 2), [ "a", "b c" ]);
 });
 
 /* ------------------------------------ special days */

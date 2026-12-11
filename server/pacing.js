@@ -2,13 +2,13 @@ import { loadState } from "./mood.js";
 import { loadTexts } from "./store.js";
 import { currentId, currentKey } from "./profiles.js";
 import { todayActivities, dayKind } from "./world.js";
+import { SERIOUS } from "./humanize.js";
 
 /* ------------------------------------ config */
 
 // Every timing rule lives here so it can be tuned (also from editlogic mode)
 // The activity name for a message she read and simply forgot to answer (brain.js words her apology)
 export const FORGOT = "อ่านแล้วลืมตอบ";
-const SERIOUS = /เศร้า|ร้องไห้|ไม่ไหว|อยากตาย|ไม่อยากอยู่|ทำร้ายตัวเอง|เครียดมาก|ป่วย|โรงพยาบาล|ด่วน|ช่วยด้วย/;
 
 const PACING = {
     forgetChance: 0.04,       // now and then she reads, means to answer, and forgets for a while
