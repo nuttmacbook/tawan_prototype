@@ -31,7 +31,7 @@ export function factsOf(memory, limit = FACTS) {
             current.facts.push(line.replace(/^\s*-\s+(\[\d{4}-\d{2}-\d{2}\]\s*)?/, "").trim());
         }
     }
-    const isCore = (s) => /เกี่ยวกับผู้ใช้|ชื่อเรียก|งาน|ครอบครัว|ความชอบ/.test(s.title);
+    const isCore = (s) => /เกี่ยวกับผู้ใช้|ข้อมูล|ชื่อเรียก|งาน|ครอบครัว|ความชอบ/.test(s.title);
     return [ ...sections.filter(isCore), ...sections.filter((s) => !isCore(s)) ]
         .flatMap((s) => s.facts.map((f) => `${f}`))
         .slice(0, limit);

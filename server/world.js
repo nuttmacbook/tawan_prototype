@@ -154,6 +154,8 @@ async function refresh({ force }) {
     await changeLife((l) => {
         l.city = found.city || l.city;
         l.stories = found.stories.filter((s) => s.status !== "ended");
+        // Dilemmas she already asked you about, so tomorrow's aren't the same one again
+        l.asked = [ ...(l.asked ?? []), ...found.stories.map((s) => s.askFriend).filter(Boolean) ].slice(-8);
         // A finished goal stays one more day so she can still be happy about it
         l.goals = found.goals.length ? found.goals : (l.goals ?? []).filter((g) => g.status !== "done");
         l.days = [ ...(l.days ?? []).filter((d) => d.date !== today()), { date: today(), dayType, reason: found.dayReason } ].slice(-14);
@@ -206,7 +208,7 @@ const RESEARCH_SYSTEM = `คุณช่วยเตรียม "วันน�
 }
 plan: ช่วงเวลาเป็นชั่วโมง 0-24, phoneAway = ไม่เห็นมือถือ, busy 0-1 = โอกาสที่จะติดธุระตอนมีข้อความเข้า
 stories: 1-3 เรื่อง เดินต่อจากเมื่อวาน จบได้ (status "ended") แล้วเริ่มเรื่องใหม่ได้
-  บางเรื่องมีทางเลือกที่เธอตัดสินใจไม่ถูก ใส่ askFriend (ไม่เกิน 1 เรื่องต่อวัน) ถ้าผู้ใช้เคยให้คำแนะนำไว้ (ใน <คำแนะนำจากผู้ใช้>) ให้เรื่องเดินตามที่เธอเลือกทำ และผลออกมาดีบ้างไม่ดีบ้างตามจริง
+  บางเรื่องมีทางเลือกที่เธอตัดสินใจไม่ถูก ใส่ askFriend (ไม่เกิน 1 เรื่องต่อวัน ไม่ทุกวัน และห้ามซ้ำกับที่เคยถาม) ถ้าผู้ใช้เคยให้คำแนะนำไว้ (ใน <คำแนะนำจากผู้ใช้>) ให้เรื่องเดินตามที่เธอเลือกทำ และผลออกมาดีบ้างไม่ดีบ้างตามจริง
   ถ้าวันนี้เป็นวันอารมณ์ไม่ดี ให้ mood สะท้อน เช่น { "หงุดหงิด": 2 } หรือ { "เศร้า": 1 }
 mood: ค่าเปลี่ยนจากชีวิตเธอเอง ครั้งละไม่เกิน ±2 ใส่เฉพาะเมื่อมีเหตุ`;
 
@@ -247,6 +249,14 @@ async function research({ persona, life, dayType = "normal" }) {
         "<คำแนะนำจากผู้ใช้>",
         (await adviceGiven()) || "(ยังไม่มี)",
         "</คำแนะนำจากผู้ใช้>",
+        "",
+        "<คนในชีวิตเธอ (ใช้ชื่อเดิม ให้เรื่องของวันเกี่ยวกับคนเหล่านี้ได้)>",
+        (await safeRead(FILES.people)).replace(/^>.*$/gm, "").trim().slice(0, 1500) || "(ยังไม่มี)",
+        "</คนในชีวิตเธอ>",
+        "",
+        "<คำถามที่เคยขอความเห็นผู้ใช้ไปแล้ว (ห้ามถามซ้ำหรือคล้ายกัน)>",
+        (life.asked ?? []).map((q) => `- ${q}`).join("\n") || "(ยังไม่มี)",
+        "</คำถามที่เคยขอความเห็นผู้ใช้ไปแล้ว>",
         "",
         "<ซีรี่ที่ดูอยู่เมื่อวาน (ดูต่อเรื่องเดิมได้ถ้ายังไม่จบ)>",
         JSON.stringify((life.today?.shows ?? []).map((s) => s.title)),
@@ -348,6 +358,36 @@ export function renderToday(info, name = "เธอ") {
         section("เป้าหมายของเธอ", (info.goals ?? []).map((g) => `- ${g.title} — ${g.status === "done" ? "สำเร็จแล้ว!" : `${g.progress}%`}${g.note ? ` · ${g.note}` : ""}`)),
         section("เรื่องยาวในชีวิต", info.stories.map((s) => `- ${s.title}: ${s.today}${s.status === "ended" ? " (จบแล้ว)" : ""}${s.askFriend ? ` · อยากถามความเห็นผู้ใช้: ${s.askFriend}` : ""}`)),
     ].filter(Boolean).join("\n").trim() + "\n";
+}
+
+/**
+ * today.md within a budget: what shapes her day (its kind, her plan, her own stories, goals) before the
+ * extras (news, links), and lines are dropped whole. A plain cut used to lose her stories, at the end.
+ */
+export function fitToday(text, budget) {
+    const raw = String(text ?? "").trim();
+    if (raw.length <= budget) return raw;
+    const [ head, ...parts ] = raw.split(/^(?=## )/m);
+    const ORDER = [ "วันนี้เป็นวันแบบไหน", "แผนวันนี้", "เรื่องยาวในชีวิต", "เป้าหมาย", "อากาศ", "ซีรี่", "เรื่องที่สนใจ", "วันหยุด", "ลิงก์", "เรื่องรอบตัว" ];
+    const rank = (p) => {
+        const i = ORDER.findIndex((t) => p.startsWith(`## ${t}`));
+        return i < 0 ? ORDER.length : i;
+    };
+    let used = head.length;
+    const out = [ head.trim() ];
+    for (const part of [ ...parts ].sort((a, b) => rank(a) - rank(b))) {
+        const [ title, ...lines ] = part.trim().split("\n");
+        const kept = [];
+        for (const l of lines) {
+            if (used + title.length + l.length + 2 > budget) break;
+            kept.push(l);
+            used += l.length + 1;
+        }
+        if (!kept.length) continue;
+        out.push(`${title}\n${kept.join("\n")}`);
+        used += title.length + 2;
+    }
+    return out.join("\n\n");
 }
 
 /* ------------------------------------ what she may put in a bubble */

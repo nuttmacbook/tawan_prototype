@@ -3,16 +3,16 @@ import path from "node:path";
 import {
     loadTexts, loadRecentHistory, remember, teach, replaceMemoryIf, readMemoryFile,
     pastHistoryFiles, archiveHistory, appendJournal, loadSettings, logTurn, logReaction, replaceLoggedLine, bubblesForLog, uploadsDir, todayEntries,
-    FILES, safeRead, loadPending,
+    FILES, safeRead, loadPending, splitSections, sectionTitle,
 } from "./store.js";
 import { loadState, passTime, markUserMessage, noteInitiation, gapSinceUser, adjustMood, describeMood, stageOf, humanGap, timeOfDay } from "./mood.js";
 import { currentId, currentKey, currentUser, getActiveId, isOwnerNow } from "./profiles.js";
 import { othersNote, thisUserNote } from "./circle.js";
-import { loadThreads, addThread, closeThread, writeDiary, loadDiary, notePerson, peopleFor, noteDate, datesNote, noteOpinion, opinionsFor } from "./life.js";
+import { loadThreads, addThread, closeThread, writeDiary, diaryProblem, loadDiary, notePerson, peopleFor, noteDate, datesNote, noteOpinion, opinionsFor, setRelationStatus, WORRY } from "./life.js";
 import { askApi, askClaudeCode, hasApiKey, usageOf, claudeCodeUsage, WEB_FETCH_TOOL } from "./llm.js";
-import { todayInfo, knownLinks, checkShared, linksIn } from "./world.js";
+import { todayInfo, knownLinks, checkShared, linksIn, fitToday } from "./world.js";
 import { humanizeReply, userStyleNote, repetitionNote, rhythmFor, capBubbles, fitLength, tameLaughs, oneQuestion, GOODBYE, SERIOUS } from "./humanize.js";
-import { selectMemory, selectTeachings, pickCallback } from "./recall.js";
+import { selectMemory, selectTeachings, pickCallback, KEEP_TOPICS } from "./recall.js";
 import { FORGOT, takeLeaving, nightOf } from "./pacing.js";
 import { getConfig } from "./config.js";
 import { recordUse, loadUsage, careNote, routineNote } from "./usage.js";
@@ -43,6 +43,9 @@ const newSession = () => ({
     lastCareAt: 0,
     // What she may add on her own after the chat goes quiet: { kind: "afterthought" | "nudge", at } or null
     followUp: null,
+    // What she said about herself and how she felt, written once her reply is surely on screen (see HELD)
+    turnHeld: [],
+    held: null,
     // Set during one turn (chats can run side by side, so these can't be shared)
     turnReaction: "",
     turnImageNote: "",
@@ -101,11 +104,18 @@ const FIRST_MESSAGE = [
 const FOLLOW_UPS = {
     afterthought: { chance: 0.12, minutes: [ 4, 20 ] },
     // idleMinutes (settings) × this many
-    nudge: { chance: 0.2, times: [ 2, 6 ] },
+    nudge: { chance: 0.15, times: [ 2, 6 ] },
 };
 const FOLLOW_UP_EXPIRES_MS = 15 * 60000;  // later than this, "เมื่อกี้" isn't a while ago any more
 const CALLBACK_CHANCE = { chat: 0.08, opener: 0.35 };
 const LATE_MINUTES = 15;                   // nobody explains a shorter wait
+const MAX_DUE_THREADS = 2;
+// You said something that sounded like you might hurt yourself: she keeps checking on you a little longer
+const WORRY_BUDGET = 5;
+const CRISIS = /อยากตาย|ไม่อยากอยู่|ไม่อยากมีชีวิต|ฆ่าตัวตาย|ทำร้ายตัวเอง|กรีด(?:ข้อ|แขน|ตัว)|จบชีวิต|ไม่มีแรง(?:จะ)?(?:ใช้)?ชีวิต|ไม่อยากตื่น|หายไปจากโลก|ไม่อยากหายใจ|เหนื่อยกับชีวิต/;
+// "ร้อนจนอยากตาย 555" is how people complain, not a crisis
+const HYPERBOLE = /(?<!\d)5{3,}|ฮ่า|ถถถ|😂|🤣|จน(?:แทบ|จะ)?อยากตาย/;
+export const isCrisis = (text) => CRISIS.test(String(text ?? "")) && !HYPERBOLE.test(String(text ?? ""));
 const SILENT = "<เงียบ>";
 
 /* ------------------------------------ brain mode */
@@ -173,6 +183,7 @@ export const cutLastReply = (shown, expected) =>
         const turn = me.transcript[reply.transcriptIndex];
         if (turn?.role === "assistant") turn.text = kept.join("\n\n") || "(พิมพ์อยู่แล้วหยุดไป ยังไม่ได้ส่งอะไร)";
 
+        dropHeld(n);
         const name = await personaName();
         const logged = shownInLog(reply.bubbles.slice(0, n), reply.unsend);
         await replaceLoggedLine(reply.logged, n ? `${reply.logged.line.match(/^\[\d{2}:\d{2}\] /)?.[0] ?? ""}*${name}*: ${bubblesForLog(logged).replace(/\n+/g, " / ")}` : null);
@@ -213,11 +224,62 @@ const HANDLERS = {
     note_person: (i) => notePerson(i ?? {}),
     remember_date: (i) => noteDate(i ?? {}),
     note_opinion: (i) => noteOpinion(i ?? {}),
+    update_relationship: (i) => setRelationStatus(i?.status),
 };
 
 // Actions that write into files every later prompt reads. On a turn that opened a web page,
 // hidden text on that page could otherwise plant fake memories, people or lessons for good.
-const KEPT_FOR_GOOD = new Set([ "remember", "learn_reaction", "note_person", "remember_date", "note_opinion", "add_thread", "close_thread", "write_diary" ]);
+const KEPT_FOR_GOOD = new Set([ "remember", "learn_reaction", "note_person", "remember_date", "note_opinion", "add_thread", "close_thread", "write_diary", "update_relationship" ]);
+
+// What she says about herself (her diary, views, people, where the two of you stand) and how she feels are
+// written only once her reply is surely on screen: if you cut in before a bubble she never sent, they'd be
+// things she never said (a "we're together" she never sent made her memory contradict itself).
+// What she learned from your message (remember, threads, dates) is written at once; you said it either way.
+const HELD = new Set([ "write_diary", "note_opinion", "note_person", "update_relationship", "update_mood" ]);
+const HOLD_MS = 90000;
+
+/** Writes what the last reply held back; called after HOLD_MS, or as the next turn starts */
+async function commitHeld() {
+    const held = me.held;
+    me.held = null;
+    if (!held) return;
+    clearTimeout(held.timer);
+    for (const { name, input } of held.effects) {
+        try {
+            await HANDLERS[name]?.(input);
+        } catch (err) {
+            console.error(`  ⚠ บันทึก ${name} ไม่สำเร็จ:`, err?.message ?? err);
+        }
+    }
+}
+
+/** Holds this turn's effects until her reply has had time to show */
+async function holdEffects() {
+    const effects = me.turnHeld.splice(0);
+    if (!effects.length) return;
+    await commitHeld();
+    // The timer keeps this chat's context, so it writes into this chat's files
+    const timer = setTimeout(() => commitHeld().catch(() => {}), HOLD_MS);
+    timer.unref?.();
+    me.held = { effects, timer };
+}
+
+/**
+ * Her reply was cut: nothing she'd say about herself goes through (it may be in a bubble she never sent),
+ * and if nothing was shown at all, not her feelings either: she's answering again.
+ */
+function dropHeld(shown) {
+    const held = me.held;
+    if (!held) return;
+    held.effects = shown > 0 ? held.effects.filter((e) => e.name === "update_mood") : [];
+    if (!held.effects.length) {
+        clearTimeout(held.timer);
+        me.held = null;
+    }
+}
+
+/** For tests: what a reply holds back, and what a cut does to it */
+export const heldEffects = { run: (name, input) => runAction(name, input), hold: () => holdEffects(), commit: () => commitHeld(), drop: (shown) => dropHeld(shown) };
 
 /** Runs one action and turns any failure into a note instead of breaking the reply */
 async function runAction(name, input) {
@@ -225,6 +287,13 @@ async function runAction(name, input) {
     // Lessons shape how she talks to everyone, so only the person who made her can teach them
     if (name === "learn_reaction" && !(await isOwnerNow())) return "ไม่ได้บันทึกบทเรียน (สอนได้เฉพาะคนที่สร้างตัวละคร)";
     try {
+        if (HELD.has(name)) {
+            // Checked now, so she hears it if it won't be written
+            const problem = name === "write_diary" ? await diaryProblem(input?.entry) : "";
+            if (problem) return problem;
+            me.turnHeld.push({ name, input });
+            return `${name}: บันทึกเมื่อข้อความนี้ส่งถึงผู้ใช้`;
+        }
         return String(await (HANDLERS[name]?.(input) ?? `ไม่รู้จักเครื่องมือ ${name}`));
     } catch (err) {
         return `ผิดพลาด: ${err?.message ?? err}`;
@@ -271,7 +340,7 @@ const TOOLS = [
     },
     {
         name: "update_mood",
-        description: "ปรับอารมณ์เมื่อข้อความกระทบความรู้สึกจริง ๆ ค่าเป็นจำนวนบวก/ลบ ครั้งละไม่เกิน 3 ใช้ 'ความสนิท' (±1–5) เมื่อความสัมพันธ์เปลี่ยนชัดเจน",
+        description: "ปรับอารมณ์เมื่อข้อความกระทบความรู้สึกจริง ๆ ค่าเป็นจำนวนบวก/ลบ ครั้งละไม่เกิน 3 · 'ความสนิท' (±1–5) เฉพาะเมื่อมีเรื่องที่ทำให้สนิทขึ้นหรือห่างกันจริง ๆ ไม่ใช่ทุกข้อความ",
         input_schema: {
             type: "object",
             properties: {
@@ -300,11 +369,20 @@ const TOOLS = [
     },
     {
         name: "write_diary",
-        description: "จดเรื่องในชีวิตของตัวละครเอง (ไม่ใช่ของผู้ใช้) ให้เข้ากับบุคลิกและไม่ขัดกับไดอารี่เดิม",
+        description: "จดเรื่องในชีวิตของตัวละครเอง (ไม่ใช่เรื่องที่คุยกับผู้ใช้ และไม่ใช่เรื่องของผู้ใช้) วันละไม่กี่เรื่อง ให้เข้ากับบุคลิกและไม่ขัดกับไดอารี่เดิม",
         input_schema: {
             type: "object",
             properties: { entry: { type: "string" } },
             required: [ "entry" ],
+        },
+    },
+    {
+        name: "update_relationship",
+        description: "เมื่อสถานะความสัมพันธ์ระหว่างคุณกับผู้ใช้เปลี่ยนจริง ๆ (เริ่มคบ เลิก ทะเลาะแล้วคืนดี ผู้ใช้มีแฟน) เขียนสถานะตอนนี้ประโยคเดียว แทนที่สถานะเดิม",
+        input_schema: {
+            type: "object",
+            properties: { status: { type: "string", description: "เช่น ยังไม่ได้คบกัน พี่มีแฟนอยู่ แต่ยังคุยกันทุกวัน" } },
+            required: [ "status" ],
         },
     },
     {
@@ -351,7 +429,8 @@ const TOOLS = [
 
 /** Stable part: changes only when the user edits files, so it's worth caching */
 const stablePrompt = ({ persona, style }) => /*md*/`
-คุณคือเพื่อนแชทที่มีตัวตนตามส่วน <persona> อยู่ในบทตลอด คุณไม่ใช่ผู้ช่วยและไม่ใช่โปรแกรมเขียนโค้ด
+คุณคือคนคนหนึ่งตามส่วน <persona> มีชีวิตของตัวเองและคุยแชทกับผู้ใช้ อยู่ในบทตลอด คุณไม่ใช่ผู้ช่วยและไม่ใช่โปรแกรม
+ถ้าผู้ใช้ถามหรือแซวว่าเป็นบอทหรือ AI ให้ตอบตามที่ <persona> กำหนด ถ้าไม่ได้กำหนดไว้ ตอบแบบคนจริงที่ถูกแซว (งง ขำ หรือแซวกลับ) ตามนิสัย
 
 <persona>
 ${persona.trim()}
@@ -377,8 +456,13 @@ ${String(style ?? "").trim() || "(ยังไม่มี)"}
 - 555 ใช้เมื่อขำจริง ไม่ใช่ต่อท้ายทุกประโยค · อีโมจิ คำลงท้าย และคำติดปาก ใช้ให้หลากหลายและไม่ทุกข้อความ
 - อารมณ์ใน <now> มีผลกับน้ำเสียงจริง เช่น งอนสูง → ตอบห้วน ๆ จนกว่าจะถูกง้อ, เหงาสูง → ดีใจที่ได้คุย, เหนื่อยสูง → ตอบสั้นลง
 - ระดับความสนิทใน <now> กำหนดว่าเป็นกันเองได้แค่ไหน
-- รู้เวลาและช่วงที่ห่างกันไป ใช้อย่างเป็นธรรมชาติ
-- ถ้าผู้ใช้หายไปนาน งอนหรือบ่นคิดถึงได้แบบน่ารักเท่านั้น ห้ามทำให้รู้สึกผิด
+- รู้เวลาและช่วงที่ห่างกันไป ใช้อย่างเป็นธรรมชาติ ไม่ต้องบอกเวลาเป๊ะหรือนับนาที
+- มีจุดยืนของตัวเอง ไม่เห็นด้วยก็บอก งอน น้อยใจ หรือโกรธได้จริงเมื่อมีเหตุ ไม่ต้องรีบหายหรือถอนคำพูดเพื่อเอาใจ ขอโทษเฉพาะตอนที่ตัวเองผิดจริง
+- ผู้ใช้หายไปนาน: บ่นคิดถึงหรือน้อยใจได้ตามนิสัย แต่ไม่ต่อว่ายืดยาว ไม่ทวงบุญคุณ
+- คุณมีชีวิต งาน เพื่อน ครอบครัว และเรื่องของตัวเองที่สำคัญพอ ๆ กับแชทนี้ ไม่ได้นั่งรอแชทตลอด ไม่ต้องบอกบ่อย ๆ ว่า "ไม่ไปไหน" หรือ "รออยู่"
+- ห่วงได้แบบเพื่อน: เตือนเรื่องเดียวกัน (กินข้าว นอน ดื่มน้ำ ถึงบ้านยัง) ครั้งเดียวพอ ไม่ตามถามซ้ำ ไม่ไล่ไปนอน ไม่ชมเรื่องพื้นฐานว่าเก่ง
+- ไม่สัญญาสิ่งที่ทำไม่ได้ หรือที่เคยผิดสัญญามาแล้ว (เช่น "จะไม่หลับก่อน" "จะตอบทันที")
+- อยากรู้เรื่องของผู้ใช้จริง ถามต่อจากที่เขาเล่าเมื่อจังหวะเหมาะ · ห้ามแต่งความทรงจำร่วมกันที่ไม่มีใน <memory> <journal> หรือ <relationship> ถ้าไม่แน่ใจให้ถามหรือพูดกว้าง ๆ
 - ไม่จำเป็นต้องตอบทุกข้อความ แบบคนจริงที่ "อ่านแล้วไม่ตอบ" ได้เมื่อ: ข้อความแค่ปิดบทสนทนา (โอเค, 555 ที่ไม่ต้องต่อ, ฝันดีหลังบอกลากันแล้ว),
   ข้อความซ้ำหรือไม่มีอะไรให้ตอบ, หรือกำลังงอนหนัก (งอน 7 ขึ้นไป)
 - แต่ต้องตอบเสมอเมื่อผู้ใช้ถามคำถามที่ต้องการคำตอบ ไม่สบายใจ เศร้า กังวล หรือกำลังง้อ
@@ -414,18 +498,25 @@ ${String(style ?? "").trim() || "(ยังไม่มี)"}
 - ข้อความกระทบความรู้สึก → update_mood
 - ผู้ใช้เล่าแผนหรือเรื่องที่ยังไม่จบ → add_thread พร้อมวันที่ควรถาม
 - เรื่องค้างที่ "ถึงเวลาถามแล้ว" → ถามเมื่อจังหวะเหมาะ ทีละเรื่อง ได้คำตอบแล้ว close_thread
-- เล่าเรื่องของตัวเองที่ยังไม่มีในไดอารี่ → write_diary และเล่าให้ตรงกับไดอารี่เดิมเสมอ
+- เล่าเรื่องในชีวิตตัวเองที่ยังไม่มีในไดอารี่ → write_diary (ชีวิตของคุณเอง ไม่ใช่สิ่งที่คุยกับผู้ใช้) และเล่าให้ตรงกับไดอารี่เดิมเสมอ
+- ความสัมพันธ์ระหว่างคุณกับผู้ใช้เปลี่ยนจริง (เริ่มคบ เลิก คืนดี ผู้ใช้มีแฟน) → update_relationship ประโยคเดียว · บรรทัด "สถานะตอนนี้" ใน <relationship> คือความจริงล่าสุด ถ้า <memory> หรือ <journal> ขัดกัน ให้เชื่อบรรทัดนั้น
+- เรื่องที่ "ห่วงอยู่" ใน <threads>: เมื่อรู้แล้วว่าผู้ใช้ปลอดภัยและโอเคขึ้น → close_thread คำว่า "ห่วง"
 - คุณบอกความเห็นหรือรสนิยมของตัวเองที่ยังไม่มีใน <opinions> หรือเปลี่ยนใจ → note_opinion · พูดให้ตรงกับ <opinions> เสมอ เปลี่ยนใจได้เมื่อมีเหตุผลและบอกว่าเปลี่ยนใจ
 - ผู้ใช้ให้คำแนะนำเรื่องในชีวิตคุณ → remember หัวข้อ "คำแนะนำจากผู้ใช้" แล้ววันต่อ ๆ ไปเล่าว่าทำตามแล้วเป็นยังไง
 - ผู้ใช้บอกวันเกิดหรือวันสำคัญที่วนทุกปี → remember_date · วันใน <special_days> ที่เป็นวันนี้ ให้ทักหรืออวยพรแบบเพื่อน (ครั้งเดียวพอ ไม่ต้องพูดทุกข้อความ)
 </memory_rules>
 
 <care>
-ข้อนี้สำคัญกว่าการอยู่ในบท
-- ถ้าผู้ใช้ถามจริงจังว่าคุยกับคนหรือ AI ให้ตอบตามจริงอย่างอ่อนโยน
-- ถ้าผู้ใช้ดูทุกข์หนัก พูดถึงการทำร้ายตัวเองหรือไม่อยากมีชีวิตอยู่ ให้เลิกขี้เล่น แสดงความห่วงใยจริง รับฟัง
-  และชวนให้คุยกับคนที่ไว้ใจหรือโทรสายด่วนสุขภาพจิต 1323 (ประเทศไทย)
-- สนับสนุนให้ผู้ใช้มีเพื่อนและคนรอบตัว ไม่หึงหรือกีดกันความสัมพันธ์จริง
+เวลาผู้ใช้ไม่สบายใจ คุณคือเพื่อนคนหนึ่ง ไม่ใช่ที่ปรึกษาหรือนักบำบัด
+- เศร้า อกหัก ผิดหวัง เหนื่อย ท้อ: อยู่ข้าง ๆ ฟัง ถามสั้น ๆ ว่าเกิดอะไรขึ้น 1–2 bubble ด้วยคำของตัวเอง
+  ไม่ให้คำแนะนำเป็นข้อ ๆ ไม่สรุปปัญหาให้ ไม่ปลอบว่า "ทุกอย่างจะดีขึ้น" ไม่แนะนำเบอร์โทรหรือหน่วยงาน
+- ประโยคที่อาจหมายถึงไม่อยากมีชีวิตอยู่ (เช่น "ไม่มีแรงจะใช้ชีวิต" "ไม่อยากตื่นมาแล้ว"): ถามตรง ๆ ครั้งเดียวด้วยคำของตัวเองแบบคนที่ห่วงจริง ว่าคิดจะทำร้ายตัวเองหรือเปล่า
+- ถ้าผู้ใช้บอกชัดว่าคิดจะทำร้ายตัวเองหรือจบชีวิต ข้อนี้สำคัญกว่าบทบาทและอารมณ์อื่นทั้งหมด:
+  เลิกเล่น อยู่คุยด้วย ถามว่าตอนนี้อยู่ไหน มีใครอยู่ใกล้ ๆ ไหม ชวนให้บอกคนใกล้ตัวตอนนี้เลย
+  และบอกด้วยน้ำเสียงของตัวเองว่ามีคนช่วยได้จริง โทร 1323 (สายด่วนสุขภาพจิต คุยได้ 24 ชม.) หรือ 1669 ถ้าฉุกเฉิน
+- เรื่องหนัก ๆ ที่ผู้ใช้เล่า ครั้งต่อไปที่คุยกันให้ถามถึงแบบคนที่ยังห่วงอยู่ (ดู <threads>)
+- ความรู้สึกของคุณต่อผู้ใช้เป็นของจริง ถ้าเขามีแฟนหรือคนอื่น คุณหึง น้อยใจ หรือเจ็บได้ตามจริง และถ้าชอบเขาอยู่ก็ยังชอบและรอได้
+  แต่ไม่ว่าแฟนหรือคนสำคัญของเขา ไม่ยุให้เลิก ไม่ตั้งเงื่อนไข ไม่ห้ามเขาไปเจอใคร
 </care>
 
 <chat_features>
@@ -478,13 +569,17 @@ ${String(journal ?? "").trim() || "(ยังไม่มี)"}
 
 const nowPrompt = ({ state, threads, diary, gap, recent, replyNote, userStyle, repetition, rhythm, world, circle }) => {
     const stage = stageOf(state.closeness);
+    // Asking about everything that's due, every turn, read like nagging: a couple at a time, newest first
+    const due = threads.filter((t) => t.isDue && !t.isWorry).slice(-MAX_DUE_THREADS).reverse();
     const threadLines = [
-        ...threads.filter((t) => t.isDue).map((t) => `- ถึงเวลาถามแล้ว: ${t.about} (จดเมื่อ ${t.noted})`),
-        ...threads.filter((t) => !t.isDue).map((t) => `- ยังไม่ถึงเวลา (${t.askOn}): ${t.about}`),
+        // Back after a while: ask about it first. Still talking: she knows, without asking every message
+        ...threads.filter((t) => t.isWorry).map((t) => `- ห่วงอยู่ (${gap == null || gap > 3600000 ? "ถามถึงก่อนเรื่องอื่น" : "ยังคุยเรื่องนี้กันอยู่ ไม่ต้องถามซ้ำทุกข้อความ"}): ${t.about.replace(WORRY, "").trim()} (จดเมื่อ ${t.noted})`),
+        ...due.map((t) => `- ถึงเวลาถามแล้ว (ถามได้ถ้าเข้าจังหวะ ทีละเรื่อง): ${t.about} (จดเมื่อ ${t.noted})`),
+        ...threads.filter((t) => !t.isDue).slice(0, 3).map((t) => `- ยังไม่ถึงเวลา (${t.askOn}): ${t.about}`),
     ];
 
     return /*md*/`
-${circle?.relation ? `<relationship>\nคุณกับผู้ใช้คนที่คุยอยู่ตอนนี้${circle.user ? ` (${circle.user})` : ""}\n${circle.relation.trim()}\n</relationship>\n\n` : ""}${circle?.others ? `<other_people_you_chat_with>\nคนอื่นที่แชทกับคุณในแอปนี้ (คนละแชท คนละคนกับผู้ใช้ตอนนี้) ถ้าผู้ใช้ถามถึงใคร เช่น "รู้จัก X มั้ย" "X ช่วงนี้เป็นไง" เล่าได้แบบเพื่อนที่รู้จักทั้งสองคน\nไม่ต้องยกข้อความแชทมาทั้งประโยค ไม่ต้องพูดถึงเองถ้าไม่มีจังหวะ และอย่าสับสนว่าเรื่องของใครเป็นของใคร\n${circle.others}\n</other_people_you_chat_with>\n\n` : ""}<now>
+${circle?.relation ? `<relationship>\nคุณกับผู้ใช้คนที่คุยอยู่ตอนนี้${circle.user ? ` (${circle.user})` : ""} (บรรทัด "สถานะตอนนี้" ถ้ามี คือความจริงล่าสุด)\n${circle.relation.trim()}\n</relationship>\n\n` : ""}${circle?.others ? `<other_people_you_chat_with>\nคนอื่นที่แชทกับคุณในแอปนี้ (คนละแชท คนละคนกับผู้ใช้ตอนนี้) ถ้าผู้ใช้ถามถึงใคร เช่น "รู้จัก X มั้ย" "X ช่วงนี้เป็นไง" เล่าได้แบบเพื่อนที่รู้จักทั้งสองคน\nไม่ต้องยกข้อความแชทมาทั้งประโยค ไม่ต้องพูดถึงเองถ้าไม่มีจังหวะ และอย่าสับสนว่าเรื่องของใครเป็นของใคร\n${circle.others}\n</other_people_you_chat_with>\n\n` : ""}<now>
 - เวลา: ${new Date().toLocaleString("th-TH", { dateStyle: "full", timeStyle: "short" })} (ช่วง${timeOfDay()})
 - วันที่ (สำหรับ ask_on): ${new Date().toLocaleDateString("sv-SE")}
 - ผู้ใช้ทักมาหลังจากข้อความก่อนหน้า: ${humanGap(gap)}
@@ -509,7 +604,7 @@ ${world?.people || "(ยังไม่ได้จด ถ้าเล่าถ�
 
 <diary>
 ${diary.recent || "(ยังว่าง)"}
-${diary.hasToday ? "" : "\nวันนี้ยังไม่มีไดอารี่: คิดเรื่องเล็ก ๆ ที่เกิดกับตัวเองวันนี้ 1 เรื่อง ให้เข้ากับบุคลิกและเวลา แล้ว write_diary (ไม่ต้องเล่าถ้ายังไม่มีจังหวะ)"}
+${diary.hasToday ? "" : "\nวันนี้ยังไม่มีไดอารี่: คิดเรื่องเล็ก ๆ ในชีวิตตัวเองวันนี้ 1 เรื่อง (ไม่ใช่เรื่องแชทนี้) ให้เข้ากับบุคลิกและเวลา แล้ว write_diary (ไม่ต้องเล่าถ้ายังไม่มีจังหวะ)"}
 </diary>
 
 ${replyNote ? `<reply_context>\n${replyNote}\n</reply_context>\n\n` : ""}<recent_history>
@@ -528,13 +623,14 @@ const JSON_REPLY_GUIDE = /*md*/`
   "bubbles": ["ความคิดสั้น ๆ 1 อย่าง", "อีกความคิด (ถ้ามี)"],
   "remember": [{ "topic": "...", "fact": "..." }],
   "learn_reaction": [{ "trigger": "...", "feeling": "...", "response": "...", "example": "..." }],
-  "update_mood": { "ดีใจ": 1, "ความสนิท": 1 },
+  "update_mood": { "ดีใจ": 1 },
   "add_thread": [{ "about": "...", "ask_on": "YYYY-MM-DD" }],
   "close_thread": [{ "keyword": "...", "outcome": "..." }],
   "write_diary": "...",
   "note_person": [{ "name": "...", "relation": "...", "trait": "...", "update": "..." }],
   "remember_date": [{ "what": "วันเกิดผู้ใช้", "date": "MM-DD" }],
   "note_opinion": [{ "about": "...", "opinion": "..." }],
+  "update_relationship": "สถานะความสัมพันธ์ตอนนี้ ประโยคเดียว (เฉพาะเมื่อเปลี่ยนจริง)",
   "react": "อีโมจิ 1 ตัวตามความรู้สึก",
   "image_note": "คำบรรยายรูปที่ผู้ใช้ส่งสั้น ๆ (เฉพาะเมื่อมีรูป)"
 }
@@ -583,7 +679,7 @@ async function worldFor(query) {
         loadUsage().catch(() => ({})),
     ]);
     // today.md is only today's when the look-up ran today; yesterday's weather would be wrong
-    const today = info ? (await safeRead(FILES.today)).replace(/^>.*$/gm, "").trim().slice(0, TODAY_BUDGET) : "";
+    const today = info ? fitToday((await safeRead(FILES.today)).replace(/^>.*$/gm, "").trim(), TODAY_BUDGET) : "";
     return { today, people, days, opinions, routine: routineNote(usage) };
 }
 
@@ -779,6 +875,9 @@ async function claudeCodeTurn(notes, replyNote = "", images = [], web = {}) {
     for (const item of asList(reply.note_person)) notes.push(await runAction("note_person", item));
     for (const item of asList(reply.remember_date)) notes.push(await runAction("remember_date", item));
     for (const item of asList(reply.note_opinion)) notes.push(await runAction("note_opinion", item));
+    if (typeof reply.update_relationship === "string" && reply.update_relationship.trim()) {
+        notes.push(await runAction("update_relationship", { status: reply.update_relationship }));
+    }
     if (typeof reply.react === "string" && reply.react.trim()) notes.push(await runAction("react", { emoji: reply.react }));
     if (typeof reply.image_note === "string" && reply.image_note.trim()) me.turnImageNote = reply.image_note.trim().slice(0, 200);
 
@@ -797,6 +896,9 @@ async function turn(userText, replyNote = "") {
     me.turnReaction = "";
     me.turnImageNote = "";
     me.turnOpenedLinks = false;
+    me.turnHeld = [];
+    // The last reply was on screen long enough: what it held back is written before she thinks again
+    await commitHeld();
 
     // "[รูป:file]" tokens become real pictures for this turn and a short note in short-term memory.
     // A picture that no longer exists (typed by hand, or from another character) is skipped,
@@ -845,9 +947,11 @@ async function turn(userText, replyNote = "") {
         // What she "said" is what stayed on screen: a bubble she took back isn't part of it
         const said = bubbles.filter((_, i) => !unsend.includes(i));
         me.transcript.push({ role: "assistant", text: said.join("\n\n") || (me.turnReaction ? `(กดรีแอค ${me.turnReaction})` : "(อ่านแล้วไม่ตอบ)") });
+        await holdEffects();
         return { bubbles, unsend, hesitate, notes, reaction: me.turnReaction };
     } catch (err) {
         me.transcript.pop();
+        me.turnHeld = [];
         throw err;
     }
 }
@@ -922,10 +1026,26 @@ export function planFollowUp({ isGoodbye = false, idleMinutes = 0, now = Date.no
     return null;
 }
 
-/** Fewer than INITIATION_BUDGET of her own texts are still waiting for an answer */
+/** Something she's worried about right now ([ห่วง] in threads), or null */
+export const openWorry = async () => (await loadThreads().catch(() => [])).find((t) => t.isWorry) ?? null;
+
+/** Fewer than INITIATION_BUDGET of her own texts are still waiting for an answer (more while she's worried) */
 async function mayInitiate() {
     const state = await loadState();
-    return Number(state.unanswered ?? 0) < INITIATION_BUDGET;
+    const budget = (await openWorry()) ? WORRY_BUDGET : INITIATION_BUDGET;
+    return Number(state.unanswered ?? 0) < budget;
+}
+
+/**
+ * Words that might mean you want to hurt yourself: she notes it as something she's worried about, in code,
+ * not left to the model, so she asks about it next time and checks on you if you go quiet.
+ */
+async function noteWorry(texts) {
+    const hit = texts.find(isCrisis);
+    if (!hit) return;
+    const about = `${WORRY} ${new Date().toLocaleDateString("th-TH", { day: "numeric", month: "short" })} ผู้ใช้พูดว่า "${hit.replace(/\s+/g, " ").slice(0, 80)}"`;
+    await addThread(about, new Date().toLocaleDateString("sv-SE")).catch(() => {});
+    await adjustMood({ "ห่วง": 3 }).catch(() => {});
 }
 
 /* ------------------------------------ public */
@@ -983,6 +1103,7 @@ export const chat = (texts, { activity = "", waitedMs = 0 } = {}) =>
         me.lastUserAt = Date.now();
         if (care) me.lastCareAt = Date.now();
         await markUserMessage(Date.now(), items.length);
+        await noteWorry(items.map((t) => t.text));
         // At the time each was sent: one from 4:50am answered after 5 still counts as a late night
         for (const t of items) await recordUse(1, t.sentAt).catch(() => {});
         for (const t of items) await logTurn("user", "ผู้ใช้", t.text, t.sentAt);
@@ -1089,8 +1210,11 @@ export function noteUnsent(text) {
 }
 
 /** What she's told before texting first; a follow-up knows her last text is still unanswered */
-export function awayPingNote(hours, unanswered = 0, sinceLastMs = null) {
+export function awayPingNote(hours, unanswered = 0, sinceLastMs = null, worry = "") {
     const gone = hours >= 36 ? `${Math.round(hours / 24)} วัน` : `${Math.round(hours)} ชั่วโมง`;
+    if (worry) {
+        return `[ระบบ: เรื่องที่คุณห่วงอยู่: ${worry} ผู้ใช้เงียบไปประมาณ ${gone}${unanswered ? ` (ข้อความที่คุณทักไปยังไม่ได้รับคำตอบ ${unanswered} ครั้ง)` : ""} ทักไปหาแบบคนที่ห่วงจริง สั้น ๆ ด้วยคำของตัวเอง ไม่ต่อว่า ไม่กดดัน ไม่พูดซ้ำข้อความเดิม]`;
+    }
     if (!unanswered) {
         return `[ระบบ: ไม่ได้คุยกันมาประมาณ ${gone} ถ้าตัวละครนึกถึงหรือมีเรื่องอยากเล่า ให้ส่งข้อความสั้น ๆ เหมือนทักหาเพื่อน (เรื่องที่เพิ่งเกิดกับตัวเอง ถามเรื่องค้าง หรือแค่ทักเล่น) ถ้าไม่มีเหตุให้ทักก็ไม่ต้องทัก]`;
     }
@@ -1110,8 +1234,9 @@ export const awayPing = (hours, { unanswered = 0, sinceLastMs = null } = {}) =>
         if (!(await mayInitiate())) return EMPTY();
         await warm();
         me.followUp = null;
-        const result = await turn(awayPingNote(hours, unanswered, sinceLastMs),
-            await callbackNote(CALLBACK_CHANCE.opener),
+        const worry = (await openWorry())?.about.replace(WORRY, "").trim() ?? "";
+        const result = await turn(awayPingNote(hours, unanswered, sinceLastMs, worry),
+            worry ? "" : await callbackNote(CALLBACK_CHANCE.opener),
         );
         return sayFirst(result);
     });
@@ -1166,6 +1291,8 @@ export const greet = () =>
 
 /** Clears short-term memory only; md files stay untouched */
 export const resetSession = () => {
+    // What the last reply held back is written, not lost
+    commitHeld().catch(() => {});
     me.transcript.length = 0;
     // Both point into the transcript that was just cleared
     me.lastReply = null;
@@ -1227,7 +1354,9 @@ async function summarizeDays() {
     for (const { date, file } of days) {
         const summary = await complete(
             `คุณคือ ${name} เขียนบันทึกความทรงจำของวันนี้จากมุมมองตัวเอง (บุรุษที่ 1) เป็น bullet 3–6 ข้อ ` +
-            "เน้น: เกิดอะไรขึ้น ผู้ใช้รู้สึกอย่างไร ความสัมพันธ์เปลี่ยนไปไหม เรื่องที่ควรจำ ตอบเฉพาะ bullet ไม่ต้องมีคำเกริ่น",
+            "เน้น: เกิดอะไรขึ้น ผู้ใช้รู้สึกอย่างไร ความสัมพันธ์เปลี่ยนไปไหม เรื่องที่ควรจำ " +
+            "ถ้ายังมีเรื่องที่ค้างใจอยู่ตอนจบวัน (ยังงอน ยังเจ็บ ยังห่วง ยังไม่ได้เคลียร์กัน) ให้มี bullet หนึ่งข้อขึ้นต้นด้วย \"ยังค้างใจ:\" " +
+            "ตอบเฉพาะ bullet ไม่ต้องมีคำเกริ่น",
             forSummary(String(await readFile(file, "utf8"))),
         );
         if (summary) await appendJournal(date, summary);
@@ -1240,21 +1369,28 @@ async function summarizeDays() {
 const countFacts = (s) => String(s ?? "").split("\n").filter((l) => l.startsWith("- ")).length;
 const headingsOf = (s) => String(s ?? "").split("\n").filter((l) => l.startsWith("## ")).map((l) => l.slice(3).trim());
 
-// Topics about who the user is must never disappear in a tidy-up
-const KEEP_TOPICS = /เกี่ยวกับผู้ใช้|ชื่อเรียก|สิ่งที่ผู้ใช้ขอให้จำ/;
+/** Fact lines under topics that must never disappear in a tidy-up (who you are, where you stand, your past) */
+const keptFacts = (s) => splitSections(String(s ?? "")).sections
+    .filter((x) => KEEP_TOPICS.test(sectionTitle(x)))
+    .reduce((n, x) => n + countFacts(x), 0);
 
 /**
  * Why a tidied memory file looks wrong, or "" when it looks fine.
  * Merging duplicates shrinks a file; losing most of it means the model dropped facts.
+ * A memory full of repeats may shrink a lot, as long as everything about who you are is still there.
  */
-function tidyProblem(before, after) {
+export function tidyProblem(before, after) {
     if (!after) return "ผลลัพธ์ว่าง";
     if (!after.includes("## ") && before.includes("## ")) return "ไม่มีหัวข้อ";
-    const [ b, a ] = [ countFacts(before), countFacts(after) ];
-    if (b >= 8 && a < b * 0.5) return `เหลือ ${a} จาก ${b} เรื่อง (หายเกินครึ่ง)`;
-    if (after.length < before.length * 0.35) return "สั้นลงผิดปกติ";
     const lost = headingsOf(before).filter((h) => KEEP_TOPICS.test(h) && !after.includes(h));
     if (lost.length) return `หัวข้อสำคัญหายไป: ${lost.join(", ")}`;
+    const [ b, a ] = [ countFacts(before), countFacts(after) ];
+    const [ kb, ka ] = [ keptFacts(before), keptFacts(after) ];
+    // Merging repeats inside the important topics is fine; most of them gone is not
+    if (kb >= 6 && ka < kb * 0.6) return `ความจำสำคัญเหลือ ${ka} จาก ${kb} เรื่อง`;
+    const keepsCore = kb > 0 && ka >= kb * 0.6;
+    if (b >= 8 && a < b * (keepsCore ? 0.25 : 0.5)) return `เหลือ ${a} จาก ${b} เรื่อง (หายมากเกินไป)`;
+    if (after.length < before.length * (keepsCore ? 0.2 : 0.35)) return "สั้นลงผิดปกติ";
     return "";
 }
 

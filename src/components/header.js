@@ -144,7 +144,7 @@ const header = (state) => /*html*/`
                     </span>
                     <span class="min-w-0">
                         <span class="hidden sm:block ${EYEBROW}" data-debug>Broker</span>
-                        <span class="flex items-center gap-1 truncate text-base font-semibold leading-tight text-white sm:text-lg"><span class="truncate" data-name>${esc(state?.name)}</span><span class="text-xs text-slate-500">▾</span></span>
+                        <span class="flex items-center gap-1 truncate text-base font-semibold leading-tight text-white sm:text-lg"><span class="truncate" data-name>${esc(state?.name)}</span><span class="shrink-0 rounded-full px-1.5 text-[10px] font-medium leading-4 text-slate-400 ring-1 ring-inset ring-white/10" title="ตัวละคร AI ที่สวมบทเป็นคน">AI</span><span class="text-xs text-slate-500">▾</span></span>
                         <span class="block truncate text-xs text-slate-400">
                             <span data-presence>ออนไลน์</span><span data-debug> · <span data-subline>${subline(state?.status)}</span></span>
                         </span>

@@ -3,7 +3,7 @@
 import "./quiet.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, writeFile, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -13,7 +13,12 @@ const profiles = await import("../server/profiles.js");
 await profiles.initProfiles();
 const pacing = await import("../server/pacing.js");
 const mood = await import("../server/mood.js");
-const { replyNoteFor, planFollowUp } = await import("../server/brain.js");
+const { replyNoteFor, planFollowUp, heldEffects, tidyProblem, isCrisis } = await import("../server/brain.js");
+const life = await import("../server/life.js");
+const store = await import("../server/store.js");
+const { selectMemory } = await import("../server/recall.js");
+const { pingDue } = await import("../server/away.js");
+const { fitToday } = await import("../server/world.js");
 const humanize = await import("../server/humanize.js");
 
 const H = 3600000;
@@ -186,4 +191,148 @@ test("typos: a neighbouring key on the Thai keyboard, never in chat-speak on pur
 test("SERIOUS: grief, breakups and crisis words count; a joke about dying doesn't", () => {
     for (const t of [ "แม่เสียชีวิตเมื่อคืน", "เลิกกันแล้ว", "ไม่มีแรงจะใช้ชีวิต", "อยากตาย", "ไม่อยากมีชีวิตอยู่แล้ว" ]) assert.ok(humanize.SERIOUS.test(t), t);
     for (const t of [ "ขำจะตาย", "กินข้าวยัง", "ตายแล้ว ลืมของ" ]) assert.ok(!humanize.SERIOUS.test(t), t);
+});
+
+/* ------------------------------------ her feelings, her life, the two of you */
+
+const today = () => new Date().toLocaleDateString("sv-SE");
+const daysAgo = (n) => new Date(Date.now() - n * 86400000).toLocaleDateString("sv-SE");
+
+test("threads: the same thing in other words is one thread; old ones stop coming up; a worry comes first", async () => {
+    await writeFile(profiles.fileOf("threads"), [
+        "# เรื่องค้าง", "",
+        `- [ ] ${daysAgo(5)} | ถามได้: ${daysAgo(5)} | คืนนี้พี่ไปผับ เช็กว่าถึงห้องยัง`,
+        `- [ ] ${daysAgo(20)} | ถามได้: ${daysAgo(19)} | พี่จะไปสัมภาษณ์งาน`,
+        `- [ ] ${daysAgo(1)} | ถามได้: ${today()} | พี่จะไปหาหมอฟัน`,
+        "",
+    ].join("\n"));
+    const live = await life.loadThreads();
+    assert.deepEqual(live.map((t) => t.about), [ "พี่จะไปหาหมอฟัน" ]);
+    assert.match(await life.addThread("พี่จะไปหาหมอฟันพรุ่งนี้", today()), /มีเรื่องค้างนี้อยู่แล้ว/);
+    assert.match(await life.addThread(`${life.WORRY} ผู้ใช้พูดว่า "ไม่อยากอยู่แล้ว"`, today()), /จดเรื่องค้าง/);
+    const worry = (await life.loadThreads()).find((t) => t.isWorry);
+    assert.ok(worry);
+});
+
+test("pingDue: worried, she checks after about 2, 12, 24 and 48 hours, then waits", () => {
+    const now = at("2026-12-10T12:00:00");
+    const worried = { awayHours: 2, maxPerDay: 4, followUps: [ 10, 12, 24 ], now };
+    assert.ok(pingDue({ ...worried, lastSeen: now - 2.5 * H }));
+    const log = (n, ago) => ({ date: "2026-12-10", count: 0, lastAt: now - ago * H, unanswered: n });
+    assert.equal(pingDue({ ...worried, lastSeen: now - 50 * H, log: log(1, 9) }), null);
+    assert.ok(pingDue({ ...worried, lastSeen: now - 50 * H, log: log(1, 11) }));
+    assert.equal(pingDue({ ...worried, lastSeen: now - 99 * H, log: log(4, 30) }), null);
+});
+
+test("diary: her own life, a few lines a day, and the newest few days in the prompt", async () => {
+    await writeFile(profiles.fileOf("diary"), "# ไดอารี่\n");
+    assert.match(await life.writeDiary("พี่บอกว่าเหนื่อยมาก ใจบีบเลย"), /ชีวิตของคุณเอง/);
+    assert.match(await life.writeDiary("ตัดคลิปเสร็จไปสองตัว เหนื่อยแต่ภูมิใจ"), /จดไดอารี่/);
+    assert.match(await life.writeDiary("ตัดคลิปเสร็จไปสองตัว เหนื่อยแต่ภูมิใจมาก"), /มีเรื่องนี้แล้ว/);
+    await life.writeDiary("ไปกินหมูกระทะกับพ่อ");
+    await life.writeDiary("ย่าทำแกงส้มให้กิน");
+    assert.match(await life.writeDiary("เดินเล่นริมหาดตอนเย็น"), /พอแล้ว/);
+    await writeFile(profiles.fileOf("diary"), [
+        "# ไดอารี่", "",
+        `## ${daysAgo(9)}`, "- เรื่องเก่ามาก", "",
+        `## ${daysAgo(1)}`, "- พี่ถามว่าคิดถึงไหม", "- ไปตลาดนัดซื้อผ้า", "",
+        `## ${today()}`, `- ${"ก".repeat(1400)}`, "- ตื่นมาฝนตก",
+    ].join("\n"));
+    const { recent, hasToday } = await life.loadDiary();
+    assert.equal(hasToday, true);
+    assert.doesNotMatch(recent, /เรื่องเก่ามาก|พี่ถามว่า/);
+    assert.match(recent, /ตื่นมาฝนตก/);
+    assert.ok(recent.length <= 1600);
+});
+
+test("relationship status: one line, replaced, never two 'truths' at once", async () => {
+    await writeFile(profiles.fileOf("relation"), "## ความสัมพันธ์กับผู้ใช้คนนี้\n- รู้จักกันมานาน\n");
+    await life.setRelationStatus("ยังไม่ได้คบกัน");
+    await life.setRelationStatus("พี่มีแฟนอยู่ แต่ยังคุยกันทุกวัน");
+    const text = await readFile(profiles.fileOf("relation"), "utf8");
+    assert.equal(text.match(/สถานะตอนนี้/g)?.length, 1);
+    assert.match(text, /สถานะตอนนี้: พี่มีแฟนอยู่/);
+    assert.match(text, /รู้จักกันมานาน/);
+});
+
+test("held back: what she'd say about herself waits for her reply, and a cut reply drops it", async () => {
+    await writeFile(profiles.fileOf("relation"), "## ความสัมพันธ์กับผู้ใช้คนนี้\n");
+    await heldEffects.run("update_relationship", { status: "คบกันแล้ว" });
+    await heldEffects.hold();
+    assert.doesNotMatch(await readFile(profiles.fileOf("relation"), "utf8"), /คบกันแล้ว/);
+    heldEffects.drop(0);
+    await heldEffects.commit();
+    assert.doesNotMatch(await readFile(profiles.fileOf("relation"), "utf8"), /คบกันแล้ว/, "never said, never written");
+
+    await heldEffects.run("update_relationship", { status: "คบกันแล้ว" });
+    await heldEffects.hold();
+    await heldEffects.commit();
+    assert.match(await readFile(profiles.fileOf("relation"), "utf8"), /คบกันแล้ว/);
+});
+
+test("dates: the same day told again in other words keeps one line", async () => {
+    await writeFile(profiles.fileOf("dates"), "# วันสำคัญ\n");
+    await life.noteDate({ what: "วันครบรอบคบกับพี่ (ใช้วันเดิมจากรอบแรก)", date: "02-23" });
+    await life.noteDate({ what: "วันครบรอบคบกับพี่ (นับต่อจากรอบแรก)", date: "02-23" });
+    await life.noteDate({ what: "วันเกิดพี่", date: "06-01" });
+    const lines = (await readFile(profiles.fileOf("dates"), "utf8")).split("\n").filter((l) => l.startsWith("- "));
+    assert.deepEqual(lines, [ "- 02-23 | วันครบรอบคบกับพี่ (นับต่อจากรอบแรก)", "- 06-01 | วันเกิดพี่" ]);
+});
+
+test("memory: facts about you under any heading come first, newest first; no doubled dates", async () => {
+    await writeFile(profiles.fileOf("memory"), "# ความจำ\n");
+    assert.match(await store.remember("ข้อมูลพี่", "[2026-10-20] พี่ชอบกินซูชิ"), /จำแล้ว/);
+    assert.doesNotMatch(await readFile(profiles.fileOf("memory"), "utf8"), /\] \[2026/);
+
+    const filler = Array.from({ length: 60 }, (_, i) => `- [2026-0${1 + (i % 9)}-1${i % 9}] เรื่องทั่วไปเรื่องที่ ${i} ${"ฯ".repeat(40)}`).join("\n");
+    const memory = `## ข้อมูลพี่\n- [2026-01-01] พี่ชื่อนัท\n- [2026-12-01] พี่ย้ายไปอยู่พัทยา\n\n## ทั่วไป\n${filler}`;
+    const picked = selectMemory(memory, "วันนี้ฝนตก", 1500);
+    assert.match(picked.text, /พี่ชื่อนัท/);
+    assert.match(picked.text, /ย้ายไปอยู่พัทยา/);
+});
+
+test("moods: hurt fades over days, a sulk in hours; a long-gone feeling makes room for a new one", async () => {
+    const t0 = at("2026-12-01T12:00:00");
+    await writeFile(profiles.fileOf("state"), [
+        "## อารมณ์ (0–10)",
+        "- ดีใจ: 6 (ปกติ 6)", "- เหงา: 3 (ปกติ 3)", "- งอน: 6 (ปกติ 0)", "- เหนื่อย: 3 (ปกติ 3)", "- ตื่นเต้น: 5 (ปกติ 5)", "- กังวล: 1 (ปกติ 1)",
+        "- เจ็บ: 6 (ปกติ 0)", "- a: 0 (ปกติ 0)", "- b: 0 (ปกติ 0)", "- c: 0 (ปกติ 0)", "- d: 0 (ปกติ 0)", "- e: 0 (ปกติ 0)",
+        "## ความสัมพันธ์", "- ความสนิท: 69.9", `- อัปเดตอารมณ์ล่าสุด: ${new Date(t0).toLocaleString("sv-SE").replace(" ", "T")}`,
+    ].join("\n"));
+    const later = await mood.passTime(t0 + 6 * H);
+    const v = (name) => later.moods.find((m) => m.name === name)?.value;
+    assert.equal(v("งอน"), 0);
+    assert.ok(v("เจ็บ") > 4.5, `เจ็บ ${v("เจ็บ")}`);
+    assert.match(await mood.adjustMood({ "หึง": 2 }), /หึง \+2/);
+    await mood.markUserMessage(t0 + 7 * H, 3);
+    await mood.markUserMessage(t0 + 8 * H, 3);
+    assert.equal((await mood.loadState()).closeness, 70, "chatting alone stops at 70");
+});
+
+test("tidyProblem: a memory full of repeats may shrink a lot, but not what it knows about you", () => {
+    const before = `## ข้อมูลพี่\n${Array.from({ length: 8 }, (_, i) => `- [2026-01-0${i + 1}] พี่ข้อ ${i}`).join("\n")}\n\n## ทั่วไป\n${Array.from({ length: 30 }, (_, i) => `- [2026-02-01] ซ้ำ ${i % 3}`).join("\n")}`;
+    const merged = `## ข้อมูลพี่\n${Array.from({ length: 8 }, (_, i) => `- [2026-01-0${i + 1}] พี่ข้อ ${i}`).join("\n")}\n\n## ทั่วไป\n- [2026-02-01] ซ้ำ 0\n- [2026-02-01] ซ้ำ 1\n- [2026-02-01] ซ้ำ 2`;
+    assert.equal(tidyProblem(before, merged), "");
+    const lost = `## ข้อมูลพี่\n- [2026-01-01] พี่ข้อ 0\n\n## ทั่วไป\n- [2026-02-01] ซ้ำ 0`;
+    assert.match(tidyProblem(before, lost), /ความจำสำคัญ/);
+});
+
+test("fitToday: her plan and her stories make it in; lines are dropped whole", () => {
+    const md = [
+        "# วันนี้ของตะวัน (2026-12-12)",
+        "## อากาศ", "- ร้อน",
+        "## เรื่องรอบตัว", ...Array.from({ length: 30 }, (_, i) => `- ข่าวที่ ${i} ${"ข".repeat(60)}`),
+        "## แผนวันนี้", "- 10:00–12:00 ตัดคลิป",
+        "## เรื่องยาวในชีวิต", "- ร้านกาแฟ: วันนี้ไปดูทำเล",
+    ].join("\n");
+    const out = fitToday(md, 600);
+    assert.ok(out.length <= 600);
+    assert.match(out, /ตัดคลิป/);
+    assert.match(out, /ร้านกาแฟ/);
+    for (const line of out.split("\n").filter((l) => l.startsWith("- ข่าว"))) assert.match(line, /ข{60}$/);
+});
+
+test("isCrisis: words that may mean self-harm, not everyday complaining", () => {
+    for (const t of [ "ไม่อยากอยู่แล้ว", "ไม่มีแรงจะใช้ชีวิตแล้ว", "อยากตาย" ]) assert.ok(isCrisis(t), t);
+    for (const t of [ "ร้อนจนอยากตาย", "อยากตาย 555 การบ้านเยอะ", "กินข้าวยัง" ]) assert.ok(!isCrisis(t), t);
 });

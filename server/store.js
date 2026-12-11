@@ -80,7 +80,8 @@ const lastSections = (text, count) => {
 export async function remember(topic, fact) {
     // One line each: a newline would start a fake heading or bullet in memory.md
     const cleanTopic = String(topic ?? "").replace(/[\r\n]+/g, " ").replace(/^#+\s*/, "").trim() || "ทั่วไป";
-    const cleanFact = String(fact ?? "").replace(/[\r\n]+/g, " ").trim();
+    // The date goes in front once; a fact that already starts with one ("[2026-10-20] ...") would show it twice
+    const cleanFact = String(fact ?? "").replace(/[\r\n]+/g, " ").trim().replace(/^\[?\d{4}-\d{2}-\d{2}\]?\s*/, "");
     if (!cleanFact) return "ไม่มีข้อมูลให้จำ";
 
     let outcome = "new";

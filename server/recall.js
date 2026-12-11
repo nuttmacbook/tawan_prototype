@@ -5,18 +5,21 @@ import { gramsOf, overlap } from "./textmatch.js";
 
 // Below these sizes everything is sent as-is; above them only what matters right now
 // Defaults only; the live values come from the settings page (server/config.js) through the budget argument
-const MEMORY_BUDGET = 3500;
-const TEACHINGS_BUDGET = 2500;
+const MEMORY_BUDGET = 5000;
+const TEACHINGS_BUDGET = 4000;
 
-// Facts about who you are are always worth knowing, whatever the topic
-const CORE_TOPICS = /เกี่ยวกับผู้ใช้|ชื่อเรียก|สิ่งที่ผู้ใช้ขอให้จำ/;
+// Facts about who you are, and where the two of you stand, are always worth knowing, whatever the topic.
+// Topic names are the model's own words ("ข้อมูลพี่", "เกี่ยวกับผู้ใช้"), so they're matched loosely
+const CORE_TOPICS = /เกี่ยวกับผู้ใช้|ข้อมูล|ชื่อเรียก|ขอให้จำ|ความสัมพันธ์/;
 const CORE_SHARE = 0.45;
 
 /* ------------------------------------ memory */
 
-// Never fade: who you are, what she calls you, what you asked her to remember, your inside jokes
-const KEEP_TOPICS = /เกี่ยวกับผู้ใช้|ชื่อเรียก|สิ่งที่ผู้ใช้ขอให้จำ|มุกภายใน|คำแนะนำจากผู้ใช้|ดูด้วยกัน/;
+// Never fade: who you are, what she calls you, what you asked her to remember, your inside jokes, your shared past
+export const KEEP_TOPICS = /เกี่ยวกับผู้ใช้|ข้อมูล|ชื่อเรียก|ขอให้จำ|ความสัมพันธ์|ความทรงจำ|มุกภายใน|คำแนะนำจากผู้ใช้|ดูด้วยกัน/;
 const dayOf = (line) => line.match(/^- \[(\d{4}-\d{2}-\d{2})\]/)?.[1] ?? "";
+// Newest by the date on the line; lines without a date count as old, and file order breaks ties
+const newestFirst = (a, b) => dayOf(b.line).localeCompare(dayOf(a.line)) || b.order - a.order;
 
 /**
  * Picks the memory lines that matter for the current conversation, keeping file order and topics.
@@ -59,13 +62,13 @@ export function selectMemory(memory, query, budget = MEMORY_BUDGET, { fadeDays =
     };
 
     // Newest core facts first, then whatever relates to what you're talking about, then the newest of the rest
-    [ ...items ].filter((x) => x.isCore).reverse().forEach((x) => take(x, budget * CORE_SHARE));
+    items.filter((x) => x.isCore).sort(newestFirst).forEach((x) => take(x, budget * CORE_SHARE));
     items
         .map((x) => ({ x, score: overlap(gramsOf(`${x.topic} ${x.line}`), q) }))
         .filter((r) => r.score > 0)
-        .sort((a, b) => b.score - a.score || b.x.order - a.x.order)
+        .sort((a, b) => b.score - a.score || newestFirst(a.x, b.x))
         .forEach((r) => take(r.x, budget));
-    [ ...items ].reverse().forEach((x) => take(x, budget));
+    [ ...items ].sort(newestFirst).forEach((x) => take(x, budget));
 
     return rebuild(items, chosen, items.length - chosen.size);
 }
