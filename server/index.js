@@ -406,7 +406,15 @@ const routes = {
 
     "POST /api/account/name": async (body, _, req) => ({ me: meOf(await users.updateProfile(req.user.id, { name: body?.name })) }),
     "POST /api/account/password": async (body, _, req, res) => {
-        await users.changePassword(req.user.id, body?.old, body?.next);
+        // Guessing the old password from a phone left signed in is limited like guessing a sign-in
+        const ip = clientIp(req);
+        if (isBlocked(ip)) throw Object.assign(new Error("ลองผิดหลายครั้งเกินไป รอสักครู่แล้วลองใหม่"), { status: 429 });
+        try {
+            await users.changePassword(req.user.id, body?.old, body?.next);
+        } catch (err) {
+            if (err?.code === "WRONG_PASSWORD") recordFailure(ip);
+            throw Object.assign(err, { status: 400 });
+        }
         // Every other device is signed out; this one gets a fresh cookie
         res.setHeader("set-cookie", await users.sessionCookie(await users.getUser(req.user.id), { secure: isHttps(req) }));
         return { ok: true };
@@ -843,18 +851,18 @@ const OWNER_ONLY = new Set([
 // Fine with no chat open yet: everything about accounts, the chat list, and making or finding a character
 const NO_BOT_OK = /^\/api\/(me|bootstrap|chats|explore|friends|dm|events\/user|stream\/user|profiles\/(build|preview|import|switch)|profiles$|push\/|presence\/|account\/|admin\/|auth\/|logic\/|restart|config|brain|backup)/;
 
-/** Signing in and signing up: the only API calls that work without an account */
+/** Signing in and signing up: the only API calls that work without an account. In English, like their screen */
 async function handleAuth(req, res, url) {
     if (req.method === "GET" && url.pathname === "/api/auth/state") {
         return send(res, 200, { hasUsers: await users.hasUsers(), me: users.publicUser(await users.userOf(req)) });
     }
-    if (req.method !== "POST" || !isOwnPage(req)) return send(res, 403, { error: "คำขอนี้ไม่ได้มาจากหน้าแชทของแอป" });
+    if (req.method !== "POST" || !isOwnPage(req)) return send(res, 403, { error: "This request didn't come from the app's own page." });
     if (url.pathname === "/api/auth/logout") {
         res.setHeader("set-cookie", users.clearCookie(isHttps(req)));
         return send(res, 200, { ok: true });
     }
     const ip = clientIp(req);
-    if (isBlocked(ip)) return send(res, 429, { error: "ลองผิดหลายครั้งเกินไป รอสักครู่แล้วลองใหม่" });
+    if (isBlocked(ip)) return send(res, 429, { error: "Too many tries. Wait a few minutes and try again." });
     const body = await readBody(req, 20_000);
     try {
         let user;
@@ -862,12 +870,12 @@ async function handleAuth(req, res, url) {
             user = await users.login(body?.handle, body?.password);
             if (!user) {
                 recordFailure(ip);
-                return send(res, 401, { error: "ไอดีหรือรหัสผ่านไม่ถูกต้อง" });
+                return send(res, 401, { error: "Wrong username or password." });
             }
         } else if (url.pathname === "/api/auth/register") {
             // The first account becomes the admin and gets everything, so it can only be made on this computer,
             // never by whoever reaches the tunnel or the Wi-Fi link first
-            if (!(await users.hasUsers()) && !isLocal(req)) return send(res, 403, { error: "บัญชีแรก (ผู้ดูแลระบบ) ต้องสมัครบนคอมที่เปิดเซิร์ฟเวอร์" });
+            if (!(await users.hasUsers()) && !isLocal(req)) return send(res, 403, { error: users.FIRST_ON_SERVER });
             user = await users.register(body ?? {}, { allowFirst: isLocal(req) }).catch((err) => {
                 recordFailure(ip);
                 throw err;
@@ -882,7 +890,7 @@ async function handleAuth(req, res, url) {
                 if (adopted.length) console.log(`  👤 ${user.name} เป็นผู้ดูแลระบบ และได้ตัวละครเดิม ${adopted.length} ตัว`);
             }
         } else {
-            return send(res, 404, { error: "ไม่พบ" });
+            return send(res, 404, { error: "Not found." });
         }
         res.setHeader("set-cookie", await users.sessionCookie(user, { secure: isHttps(req) }));
         return send(res, 200, { me: users.publicUser(user) });

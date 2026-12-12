@@ -16,6 +16,7 @@ const HANDLE = /^[a-z0-9_.]{3,20}$/;
 const MIN_PASSWORD = 6;
 const COOKIE = "sid";
 const SESSION_DAYS = 60;
+export const FIRST_ON_SERVER = "The first account (the admin) has to be created on the computer running the server.";
 
 const newUserId = () => `u${crypto.randomBytes(6).toString("hex")}`;
 
@@ -39,7 +40,8 @@ async function loadAll() {
         try {
             return await parseUsers(USERS_BACKUP);
         } catch {
-            throw new Error("ไฟล์บัญชี (data/users.json) เสีย ตรวจหรือกู้จาก users.json.bak ก่อน");
+            // Seen first on the sign-in screen, which is in English
+            throw new Error("The account file (data/users.json) is damaged. Check it, or restore it from users.json.bak.");
         }
     }
 }
@@ -114,22 +116,23 @@ export async function inviteCode({ rotate = false } = {}) {
 
 /**
  * Makes an account. The very first one is the admin (the person running this server) and needs no invite.
+ * Its errors show on the sign-in screen, so they're in English like that screen.
  * @returns {Promise<object>} the new user
  */
 export async function register({ name, handle, password, invite = "" }, { allowFirst = true } = {}) {
     const n = cleanName(name);
     const h = cleanHandle(handle);
-    if (!n) throw new Error("ใส่ชื่อที่แสดงก่อน");
-    if (!HANDLE.test(h)) throw new Error("ไอดีใช้ a-z 0-9 _ . ยาว 3–20 ตัว");
-    if (String(password ?? "").length < MIN_PASSWORD) throw new Error(`รหัสผ่านอย่างน้อย ${MIN_PASSWORD} ตัว`);
+    if (!n) throw new Error("Enter a display name.");
+    if (!HANDLE.test(h)) throw new Error("Usernames are 3–20 characters: a-z, 0-9, _ and .");
+    if (String(password ?? "").length < MIN_PASSWORD) throw new Error(`Passwords need at least ${MIN_PASSWORD} characters.`);
     const passHash = await hashPassword(password);
     const code = await inviteCode();
     return change((all) => {
         const list = Object.values(all.users);
         const isFirst = list.length === 0;
-        if (isFirst && !allowFirst) throw new Error("บัญชีแรก (ผู้ดูแลระบบ) ต้องสมัครบนคอมที่เปิดเซิร์ฟเวอร์");
-        if (!isFirst && String(invite ?? "").trim() !== code) throw new Error("รหัสเชิญไม่ถูกต้อง (ขอจากคนที่เปิดเซิร์ฟเวอร์)");
-        if (list.some((u) => u.handle === h)) throw new Error("ไอดีนี้มีคนใช้แล้ว");
+        if (isFirst && !allowFirst) throw new Error(FIRST_ON_SERVER);
+        if (!isFirst && String(invite ?? "").trim() !== code) throw new Error("Wrong invite code. Ask whoever runs the server.");
+        if (list.some((u) => u.handle === h)) throw new Error("That username is taken.");
         const user = blank({ id: newUserId(), handle: h, name: n, passHash, role: isFirst ? "admin" : "user", createdAt: Date.now() });
         all.users[user.id] = user;
         return user;
@@ -144,10 +147,14 @@ export async function login(handle, password) {
     return ok && user ? user : null;
 }
 
+/**
+ * Your own password, from inside the app (so the messages are Thai). A wrong old password has
+ * code WRONG_PASSWORD, so the route can count it like a wrong sign-in.
+ */
 export async function changePassword(id, oldPassword, newPassword) {
     const user = await getUser(id);
-    if (!user || !(await checkPassword(oldPassword, user.passHash))) throw new Error("รหัสผ่านเดิมไม่ถูกต้อง");
-    if (String(newPassword ?? "").length < MIN_PASSWORD) throw new Error(`รหัสผ่านอย่างน้อย ${MIN_PASSWORD} ตัว`);
+    if (!user || !(await checkPassword(oldPassword, user.passHash))) throw Object.assign(new Error("รหัสผ่านเดิมไม่ถูกต้อง"), { code: "WRONG_PASSWORD" });
+    if (String(newPassword ?? "").length < MIN_PASSWORD) throw new Error(`รหัสผ่านใหม่อย่างน้อย ${MIN_PASSWORD} ตัว`);
     const passHash = await hashPassword(newPassword);
     // A new version signs every other device out
     await change((all) => {

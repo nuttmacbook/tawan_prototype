@@ -31,8 +31,8 @@ test("accounts: the first is the admin, the rest need the invite code, handles a
     assert.equal(admin.role, "admin");
     assert.equal(admin.handle, "nutt");
     assert.equal(bee.role, "user");
-    await assert.rejects(users.register({ name: "ซี", handle: "cee", password: "secret3", invite: "wrong" }), /รหัสเชิญ/);
-    await assert.rejects(users.register({ name: "ซ้ำ", handle: "NUTT", password: "secret3", invite }), /มีคนใช้แล้ว/);
+    await assert.rejects(users.register({ name: "ซี", handle: "cee", password: "secret3", invite: "wrong" }), /invite code/);
+    await assert.rejects(users.register({ name: "ซ้ำ", handle: "NUTT", password: "secret3", invite }), /taken/);
     assert.equal((await users.login("nutt", "secret1"))?.id, admin.id);
     assert.equal(await users.login("nutt", "wrong!!"), null);
     assert.equal(await users.login("nobody", "secret1"), null);
@@ -46,6 +46,16 @@ test("sign-in cookie: accepted as is, refused when changed, and a password chang
     assert.equal(await users.userOf(req(cookie.replace(bee.id, admin.id))), null);
     await users.changePassword(bee.id, "secret2", "secret22");
     assert.equal(await users.userOf(req(cookie)), null);
+});
+
+test("changePassword: needs the old password, keeps the rules for a new one", async () => {
+    // A wrong old password is told apart, so the route can count it like a wrong sign-in
+    await assert.rejects(users.changePassword(bee.id, "not-it", "another1"), (err) => err?.code === "WRONG_PASSWORD");
+    await assert.rejects(users.changePassword(bee.id, "secret22", "short"), /อย่างน้อย 6/);
+    assert.equal((await users.login("bee", "secret22"))?.id, bee.id, "nothing changed after a failed try");
+    await users.changePassword(bee.id, "secret22", "secret2");
+    assert.equal(await users.login("bee", "secret22"), null);
+    assert.equal((await users.login("bee", "secret2"))?.id, bee.id);
 });
 
 test("adoptLegacy: the old character becomes the admin's, with her chat and how she knew them", async () => {

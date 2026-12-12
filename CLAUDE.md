@@ -9,6 +9,7 @@
 - สไตล์โค้ด: vanilla JS + ES modules, เยื้อง 4 ช่อง, double quotes, มี semicolon, trailing comma,
   UI เป็น template string ขึ้นต้นด้วย `/*html*/`, handler ประกาศบน `window`, เลือก DOM ด้วย `data-*`,
   Tailwind v4 ธีมมืด slate/sky, คอมเมนต์ภาษาอังกฤษสั้น ๆ อธิบาย "ทำไม", ข้อความใน UI เป็นภาษาไทย
+  ยกเว้นหน้าล็อกอิน/สมัคร (`authScreen()`) และข้อความผิดพลาดของ `/api/auth/*` กับ `register()` ที่เป็นภาษาอังกฤษ
 - ป้องกันค่า undefined ด้วย optional chaining เสมอ ห้าม throw ตอน render
 - เขียนไฟล์ข้อมูลผ่าน `server/fsutil.js` เท่านั้น (`updateText()` หรือ `withFileLock()` + `writeAtomic()`) ห้ามอ่านแล้ว `writeFile` ตรง ๆ เพราะหลายงานแก้ไฟล์เดียวกันพร้อมกันได้ (ข้อความหาย, ไฟล์ครึ่ง ๆ ตอนไฟดับ)
 - งานที่ใช้เวลานานทำงานแบบ "ปักตัวละคร + ผู้ใช้" (`pinProfile(fn, bot, user)` ใน `server/profiles.js`) path ไฟล์มาจาก `currentId()` / `currentUser()` ไม่ใช่ตัวที่เปิดอยู่ตอนนั้น · ทุกคำขอ API ถูกปักกับผู้ใช้ที่ล็อกอินอยู่ใน `handleApi()` ของ `server/index.js`
@@ -29,7 +30,7 @@
 | เลือกความจำ/สิ่งที่สอนที่ส่งให้สมอง, งบตัวอักษร | `server/recall.js` | `selectMemory()` (ใหม่สุดตามวันที่ก่อน), `selectTeachings()`, `CORE_TOPICS` (จับหัวข้อแบบกว้าง เช่น "ข้อมูลพี่") |
 | ตัววัดขนาด prompt, token ที่ใช้ | `server/brain.js` (`contextFor()`, `promptStats()`) + `src/components/chat.js` (`promptMeter()`) | |
 | จัดระเบียบความจำอัตโนมัติ, ยกเลิกส่ง/แก้ไขข้อความ | `server/index.js` | `maybeTidyMemory()`, routes `/api/unsend`, `/api/edit` |
-| บัญชีผู้ใช้, สมัคร/ล็อกอิน, รหัสเชิญ, คุกกี้ที่เซ็นแล้ว, เพื่อน | `server/users.js` (test: `test/accounts.test.js`) + `server/index.js` | `register()` (บัญชีแรกเป็น admin), `login()`, `sessionCookie()` / `userOf()`, `inviteCode()`, `requestFriend()`, `answerFriend()` · `handleAuth()` และ `handleApi()` ใน index.js · หน้าเว็บ `authScreen()` ใน `src/components/people.js` |
+| บัญชีผู้ใช้, สมัคร/ล็อกอิน, รหัสเชิญ, คุกกี้ที่เซ็นแล้ว, เปลี่ยนรหัสผ่าน, เพื่อน | `server/users.js` (test: `test/accounts.test.js`) + `server/index.js` | `register()` (บัญชีแรกเป็น admin), `login()`, `changePassword()` (ต้องใส่รหัสเดิม เครื่องอื่นออกจากระบบด้วย `tokenVersion`), `sessionCookie()` / `userOf()`, `inviteCode()`, `requestFriend()`, `answerFriend()` · `handleAuth()`, `handleApi()` และ route `/api/account/password` (ใส่รหัสเดิมผิดนับรวมกับการล็อกอินผิด `recordFailure()`) ใน index.js · หน้าเว็บ `authScreen()`, `passwordForm()` ใน `src/components/people.js` (หน้า 401 ของเครื่องที่ถูกออกจากระบบกลับไปหน้าล็อกอินใน `call()` ของ `src/api.js`) |
 | ตัวละครสาธารณะ/ส่วนตัว, เพิ่มแชทกับตัวละครของคนอื่น, ค้นหาคนและตัวละคร | `server/profiles.js` + `server/index.js` | `botMeta()` / `setBotMeta()` (`owner.json`), `ensureChat()`, `chatUsers()` · routes `/api/explore`, `/api/chats/*`, `/api/profiles/visibility` · หน้าเว็บ `chatListMenu()`, `peopleBody()` |
 | ย้ายข้อมูลเดิมเข้าบัญชีแรก | `server/profiles.js` | `adoptLegacy()`, `splitRelation()` (ย้ายหัวข้อ "ความสัมพันธ์กับผู้ใช้" จาก persona.md ไป relation.md ของแชทนั้น) |
 | ตัวละครรู้จักคนอื่นที่คุยกับเธอ ("รู้จัก B มั้ย") | `server/circle.js` + `server/brain.js` | `othersNote()`, `factsOf()`, `thisUserNote()` · `<relationship>`, `<other_people_you_chat_with>` ใน `nowPrompt` (ยังไม่มีการตั้งค่าความเป็นส่วนตัว) |
@@ -99,7 +100,7 @@
 | หน้าตาแชท / สถานะ | `src/components/chat.js` | |
 | หน้าตาแถบสอน | `src/components/teach.js` | |
 | หน้าตาโหมด editlogic | `src/components/logic.js` | |
-| หัวหน้าเว็บ, แถบ, โหมด full role, ป้าย "AI" ข้างชื่อตัวละคร | `src/components/header.js` | |
+| หัวหน้าเว็บ, แถบ, โหมด full role, ป้าย "AI" เหนือชื่อตัวละคร (เฉพาะโหมดแก้ไข ซ่อนใน full role ด้วย `data-debug`) | `src/components/header.js` | |
 
 ## หลังแก้
 - แก้ไฟล์ใน `server/` หรือ `scripts/` ต้องรีสตาร์ทเซิร์ฟเวอร์ (หน้าเว็บมีปุ่มให้) ถ้าเปิดไม่ขึ้น หรือเปิดได้แต่ `/api/health` ไม่ตอบใน 30 วินาที ระบบจะย้อนกลับเอง

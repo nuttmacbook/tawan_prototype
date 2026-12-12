@@ -132,6 +132,8 @@ const profileMenu = (state) => {
     `;
 };
 
+// The "AI" badge above her name is data-debug: it shows in editor mode and hides in full role,
+// where the chat should read like a chat with a person
 const header = (state) => /*html*/`
     <header class="${CARD} relative z-20 flex flex-col gap-3 p-3 sm:p-4">
         <div class="flex items-center gap-2 sm:gap-3">
@@ -143,8 +145,11 @@ const header = (state) => /*html*/`
                         <span class="absolute -right-1.5 -top-1.5 hidden h-4 min-w-4 place-items-center rounded-full bg-pink-500 px-1 text-[10px] font-bold text-slate-950" data-menu-badge></span>
                     </span>
                     <span class="min-w-0">
-                        <span class="hidden sm:block ${EYEBROW}" data-debug>Broker</span>
-                        <span class="flex items-center gap-1 truncate text-base font-semibold leading-tight text-white sm:text-lg"><span class="truncate" data-name>${esc(state?.name)}</span><span class="shrink-0 rounded-full px-1.5 text-[10px] font-medium leading-4 text-slate-400 ring-1 ring-inset ring-white/10" title="ตัวละคร AI ที่สวมบทเป็นคน">AI</span><span class="text-xs text-slate-500">▾</span></span>
+                        <span class="mb-0.5 flex items-center gap-1.5" data-debug>
+                            <span class="rounded-full bg-sky-500/15 px-1.5 text-[10px] font-bold leading-4 text-sky-300 ring-1 ring-inset ring-sky-400/30" title="ตัวละคร AI">AI</span>
+                            <span class="hidden sm:inline ${EYEBROW}">Broker</span>
+                        </span>
+                        <span class="flex items-center gap-1 truncate text-base font-semibold leading-tight text-white sm:text-lg"><span class="truncate" data-name>${esc(state?.name)}</span><span class="text-xs text-slate-500">▾</span></span>
                         <span class="block truncate text-xs text-slate-400">
                             <span data-presence>ออนไลน์</span><span data-debug> · <span data-subline>${subline(state?.status)}</span></span>
                         </span>
