@@ -13,6 +13,8 @@ async function call(path, body) {
         data = await res.json();
     } catch {}
 
+    // Signed out from here (a password change on another device, an expired cookie): back to the sign-in screen
+    if (res.status === 401 && data?.needsLogin) location.reload();
     if (!res.ok) throw new Error(data?.error || `เซิร์ฟเวอร์ตอบ ${res.status}`);
     return data;
 }
@@ -84,6 +86,7 @@ export const api = {
     login: (handle, password) => call("/api/auth/login", { handle, password }),
     register: (data) => call("/api/auth/register", data),
     logout: () => call("/api/auth/logout", {}),
+    changePassword: (old, next) => call("/api/account/password", { old, next }),
     invite: () => call("/api/admin/invite"),
     rotateInvite: () => call("/api/admin/invite", {}),
     // Chats, sharing, friends

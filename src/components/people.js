@@ -5,34 +5,52 @@ import { esc, CARD, EYEBROW, INPUT, BTN, BTN_GHOST, initial } from "./ui.js";
 /**
  * The first screen without an account. Signing up needs the invite code from whoever runs
  * the server, except for the very first account (the admin).
+ * In English, unlike the rest of the app (see CLAUDE.md); so are the /api/auth/* errors shown here.
  * @param {{ hasUsers: boolean, mode?: "login" | "register" }} options
  */
 const authScreen = ({ hasUsers, mode = hasUsers ? "login" : "register" }) => {
     const isRegister = mode === "register";
     const field = (label, control) => `<label class="block space-y-1"><span class="text-xs font-medium text-slate-300">${label}</span>${control}</label>`;
     return /*html*/`
-        <div class="grid h-full place-items-center p-4">
+        <div class="grid h-full place-items-center p-4" lang="en">
             <form class="${CARD} w-full max-w-sm space-y-4 p-5" data-auth-form data-mode="${mode}" onsubmit="submitAuth(event)">
                 <div>
                     <p class="${EYEBROW}">Broker</p>
-                    <h1 class="text-lg font-semibold text-white">${isRegister ? (hasUsers ? "สมัครบัญชี" : "สร้างบัญชีแรก") : "เข้าสู่ระบบ"}</h1>
-                    ${!hasUsers ? `<p class="mt-1 text-xs text-slate-400">บัญชีแรกเป็นผู้ดูแลระบบ และได้ตัวละครกับแชทเดิมในเครื่องนี้ทั้งหมด</p>` : ""}
+                    <h1 class="text-lg font-semibold text-white">${isRegister ? (hasUsers ? "Create an account" : "Create the first account") : "Sign in"}</h1>
+                    ${!hasUsers ? `<p class="mt-1 text-xs text-slate-400">The first account is the admin and gets every character and chat already on this computer.</p>` : ""}
                 </div>
-                ${isRegister ? field("ชื่อที่แสดง", `<input name="name" required maxlength="40" class="${INPUT}" placeholder="เช่น นัท" autocomplete="nickname" />`) : ""}
-                ${field("ไอดี", `<input name="handle" required maxlength="20" class="${INPUT}" placeholder="a-z 0-9 _ ." autocomplete="username" autocapitalize="none" spellcheck="false" />`)}
-                ${field("รหัสผ่าน", `<input name="password" type="password" required minlength="6" class="${INPUT}" autocomplete="${isRegister ? "new-password" : "current-password"}" />`)}
-                ${isRegister && hasUsers ? field("รหัสเชิญ", `<input name="invite" required class="${INPUT}" placeholder="ขอจากคนที่เปิดเซิร์ฟเวอร์" autocapitalize="none" spellcheck="false" />`) : ""}
-                <button type="submit" class="${BTN} w-full" data-auth-submit>${isRegister ? "สมัครและเข้าใช้" : "เข้าสู่ระบบ"}</button>
+                ${isRegister ? field("Display name", `<input name="name" required maxlength="40" class="${INPUT}" placeholder="e.g. Nutt" autocomplete="nickname" />`) : ""}
+                ${field("Username", `<input name="handle" required maxlength="20" class="${INPUT}" placeholder="a-z 0-9 _ ." autocomplete="username" autocapitalize="none" spellcheck="false" />`)}
+                ${field("Password", `<input name="password" type="password" required minlength="6" class="${INPUT}" autocomplete="${isRegister ? "new-password" : "current-password"}" />`)}
+                ${isRegister && hasUsers ? field("Invite code", `<input name="invite" required class="${INPUT}" placeholder="Ask whoever runs the server" autocapitalize="none" spellcheck="false" />`) : ""}
+                <button type="submit" class="${BTN} w-full" data-auth-submit>${isRegister ? "Sign up" : "Sign in"}</button>
                 <p class="min-h-4 text-xs text-rose-300" data-auth-msg role="alert"></p>
                 ${hasUsers ? /*html*/`
                     <button type="button" class="w-full text-center text-xs text-sky-300 hover:text-sky-200" data-mode="${isRegister ? "login" : "register"}" onclick="showAuth(this.dataset.mode)">
-                        ${isRegister ? "มีบัญชีแล้ว · เข้าสู่ระบบ" : "ยังไม่มีบัญชี · สมัคร"}
+                        ${isRegister ? "Have an account? Sign in" : "No account yet? Sign up"}
                     </button>` : ""}
-                <p class="border-t border-white/5 pt-3 text-center text-[11px] leading-relaxed text-slate-500">ตัวละครในแอปนี้คือ AI ที่สวมบทเป็นคน ในแชทเธอจะคุยและเชื่อว่าตัวเองเป็นคนจริง</p>
             </form>
         </div>
     `;
 };
+
+/**
+ * Your own password, from inside the app. The old one is asked first, so a phone left signed in
+ * can't take the account; every other device is signed out afterwards.
+ */
+const passwordForm = (me) => /*html*/`
+    <details class="rounded-xl px-2 py-1 text-left text-sm text-slate-300" data-password-box>
+        <summary class="cursor-pointer py-1 hover:text-white">🔑 เปลี่ยนรหัสผ่าน</summary>
+        <form class="space-y-2 pb-1 pt-1" data-password-form onsubmit="changePassword(event)">
+            <input type="text" name="username" value="${esc(me?.handle)}" autocomplete="username" class="hidden" tabindex="-1" aria-hidden="true" />
+            <input name="old" type="password" required autocomplete="current-password" placeholder="รหัสผ่านเดิม" aria-label="รหัสผ่านเดิม" class="${INPUT}" />
+            <input name="next" type="password" required minlength="6" autocomplete="new-password" placeholder="รหัสผ่านใหม่ (อย่างน้อย 6 ตัว)" aria-label="รหัสผ่านใหม่" class="${INPUT}" />
+            <input name="again" type="password" required minlength="6" autocomplete="new-password" placeholder="รหัสผ่านใหม่อีกครั้ง" aria-label="รหัสผ่านใหม่อีกครั้ง" class="${INPUT}" />
+            <button type="submit" class="${BTN} w-full" data-password-submit>บันทึกรหัสผ่านใหม่</button>
+            <p class="min-h-4 text-xs text-slate-400" data-password-msg role="status">เครื่องอื่นที่ล็อกอินไว้จะออกจากระบบ เครื่องนี้ใช้ต่อได้</p>
+        </form>
+    </details>
+`;
 
 /* ------------------------------------ no chat yet */
 
@@ -50,6 +68,7 @@ const noChatCard = (me) => /*html*/`
                 <button type="button" class="${BTN_GHOST}" onclick="openPeople()">🔎 ค้นหาตัวละคร / เพื่อน</button>
                 <button type="button" class="text-xs text-slate-500 hover:text-slate-300" onclick="logout()">ออกจากระบบ</button>
             </div>
+            ${passwordForm(me)}
         </div>
     </div>
 `;
@@ -115,13 +134,14 @@ const chatListMenu = (state) => {
     `;
 };
 
-/** Who's signed in, and the admin's invite code */
+/** Who's signed in, changing your password, and the admin's invite code */
 const accountMenu = (me) => /*html*/`
     <div class="my-1 h-px bg-white/5"></div>
     <div class="flex items-center gap-2 px-2 py-1.5 text-sm">
         <span class="min-w-0 flex-1 truncate text-slate-300">${esc(me?.name)} <span class="text-xs text-slate-500">@${esc(me?.handle)}${me?.isAdmin ? " · ผู้ดูแลระบบ" : ""}</span></span>
         <button type="button" onclick="logout()" class="rounded-lg px-2 py-1 text-xs text-slate-400 hover:bg-white/5 hover:text-white">ออกจากระบบ</button>
     </div>
+    ${passwordForm(me)}
     ${me?.isAdmin ? /*html*/`
         <details class="rounded-xl px-2 py-1 text-sm text-slate-300" ontoggle="if (this.open) loadInvite()">
             <summary class="cursor-pointer py-1 hover:text-white">🎟 รหัสเชิญเพื่อนมาสมัคร</summary>

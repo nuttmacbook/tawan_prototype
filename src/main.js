@@ -1480,7 +1480,10 @@ if (typeof window !== "undefined") {
             await (form?.dataset.mode === "register" ? api.register(data) : api.login(data.handle, data.password));
             location.reload();
         } catch (err) {
-            if (msg) msg.textContent = err?.message ?? String(err);
+            // This screen is in English; the server's own errors here are too, but not a bare status from a proxy
+            const text = err?.message ?? String(err);
+            const status = text.match(/^เซิร์ฟเวอร์ตอบ (\d+)/)?.[1];
+            if (msg) msg.textContent = status ? `The server answered ${status}. Try again in a moment.` : text;
             if (btn) btn.disabled = false;
         }
     };
@@ -1489,6 +1492,30 @@ if (typeof window !== "undefined") {
             await api.logout();
         } catch {}
         location.reload();
+    };
+    window.changePassword = async (e) => {
+        e?.preventDefault?.();
+        const form = e?.target;
+        const data = Object.fromEntries(new FormData(form).entries());
+        const msg = form?.querySelector("[data-password-msg]");
+        const btn = form?.querySelector("[data-password-submit]");
+        const say = (text, tone) => {
+            if (!msg) return;
+            msg.textContent = text;
+            msg.className = `min-h-4 text-xs ${tone === "error" ? "text-rose-300" : "text-emerald-300"}`;
+        };
+        if (data.next !== data.again) return say("รหัสผ่านใหม่สองช่องไม่ตรงกัน", "error");
+        if (data.next === data.old) return say("รหัสผ่านใหม่ต้องไม่ซ้ำกับรหัสเดิม", "error");
+        if (btn) btn.disabled = true;
+        try {
+            await api.changePassword(data.old, data.next);
+            form?.reset();
+            say("เปลี่ยนรหัสผ่านแล้ว เครื่องอื่นออกจากระบบแล้ว", "ok");
+        } catch (err) {
+            say(err?.message ?? String(err), "error");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
     };
     window.loadInvite = async () => {
         try {
@@ -1976,9 +2003,10 @@ async function boot() {
         state.hasUsers = auth?.hasUsers === true;
         if (!auth?.me) return window.showAuth(state.hasUsers ? "login" : "register");
     } catch (err) {
+        // Before signing in, so in English like the sign-in screen
         document.getElementById("app").innerHTML = /*html*/`
-            <div class="grid h-full place-items-center p-6 text-center">
-                <p class="max-w-sm text-sm text-rose-200">เชื่อมต่อเซิร์ฟเวอร์ไม่ได้: ${esc(err.message)}<br><span class="text-slate-400">ตรวจว่าเปิด npm run dev อยู่</span></p>
+            <div class="grid h-full place-items-center p-6 text-center" lang="en">
+                <p class="max-w-sm text-sm text-rose-200">Can't reach the server: ${esc(err.message)}<br><span class="text-slate-400">Check that npm run dev is running.</span></p>
             </div>`;
         return;
     }
